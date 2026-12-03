@@ -11,6 +11,8 @@ from app.processing.exceptions import (
     CorruptedDocumentError,
     EncryptedDocumentError,
     InvalidProcessingInputError,
+    OrchestrationCapacityExceededError,
+    OrchestrationShutdownError,
     ProcessingError,
     ProcessingResourceLimitExceededError,
     ProcessorConfigurationError,
@@ -34,6 +36,7 @@ from app.processing.result import (
     PageResult,
     ProcessingResult,
 )
+from app.processing.runtime import ProcessingRuntime
 from app.processing.stream import PrefixedStreamReader
 from app.processing.types import (
     DocumentFormat,
@@ -53,6 +56,8 @@ __all__ = [
     "FormatDetector",
     "ImageProcessor",
     "InvalidProcessingInputError",
+    "OrchestrationCapacityExceededError",
+    "OrchestrationShutdownError",
     "PDFProcessor",
     "PageResult",
     "PrefixedStreamReader",
@@ -62,6 +67,7 @@ __all__ = [
     "ProcessingLimits",
     "ProcessingResourceLimitExceededError",
     "ProcessingResult",
+    "ProcessingRuntime",
     "ProcessingStatus",
     "ProcessorConfigurationError",
     "ProcessorExecutionError",

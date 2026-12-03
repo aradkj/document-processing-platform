@@ -19,6 +19,8 @@ def test_default_processing_settings() -> None:
     assert settings.PROCESSING_MAX_PAGES == 1_000
     assert settings.PROCESSING_MAX_IMAGE_PIXELS == 50_000_000
     assert settings.PROCESSING_MAX_METADATA_SIZE_BYTES == 65_536
+    assert settings.PROCESSING_MAX_RESULT_SIZE_BYTES == 33_554_432
+    assert settings.PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS == 16
 
 
 @pytest.mark.parametrize(
@@ -36,6 +38,10 @@ def test_default_processing_settings() -> None:
         ("PROCESSING_MAX_IMAGE_PIXELS", 500_000_001),  # > 500 MP
         ("PROCESSING_MAX_METADATA_SIZE_BYTES", 500),  # < 1024
         ("PROCESSING_MAX_METADATA_SIZE_BYTES", 1_048_577),  # > 1 MiB
+        ("PROCESSING_MAX_RESULT_SIZE_BYTES", 1023),  # < 1024
+        ("PROCESSING_MAX_RESULT_SIZE_BYTES", 134_217_729),  # > 128 MiB
+        ("PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS", 0),  # < 1
+        ("PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS", 257),  # > 256
     ],
 )
 def test_processing_settings_validation_boundaries(field: str, invalid_val: int | float) -> None:

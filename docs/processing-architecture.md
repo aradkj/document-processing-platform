@@ -465,9 +465,36 @@ Phase 4.4 implements `ImageProcessor` (`app/processing/processors/image.py`) ext
 
 ---
 
-## 10. Deferred Work
+## 10. Processing Orchestration & Result Storage (Phase 4.5)
+
+### A. Architecture & Decoupled Orchestration Workflow
+
+Phase 4.5 introduces `ProcessingOrchestrator` (`app/services/processing_orchestrator.py`) and `ProcessingRuntime` (`app/processing/runtime.py`) to connect `StorageBackend`, `FormatDetector`, `PrefixedStreamReader`, `ProcessorRegistry` (`PDFProcessor` / `ImageProcessor`), and `ProcessingLifecycleService` (`DocumentProcessing` JSONB storage) into one internal workflow without adding HTTP processing routes:
+
+1. **Candidate Inspection & Orchestration Slot Acquisition**: Acquires an orchestration permit (`PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS`) from `ProcessingRuntime` (`OrchestrationCapacityExceededError` / `OrchestrationShutdownError` reject before creating a `pending` row). Reads candidate `Document` metadata (`deletion_pending_at` guard) and verifies a candidate processor exists for the stored `content_type`. If no candidate exists, creates a `pending` execution and persists a deterministic `FAILED` terminal state (`UNSUPPORTED_DOCUMENT_FORMAT`) rather than leaving an orphaned pending row.
+2. **Short `PENDING` -> `RUNNING` Creation**: Opens a short PostgreSQL session via `session_factory` to create the `pending` execution record and closes the session before opening storage.
+3. **Pre-Run Deletion Guard & `RUNNING` Transition**: Re-opens a short transaction, locks `Document` before `DocumentProcessing`, verifies `deletion_pending_at is None`, and transitions `pending -> running`. If `deletion_pending_at` is set, transitions `pending -> cancelled` and raises `DocumentPendingDeletionError`.
+4. **Single-Open Format Detection & Stream Execution**: Calls `storage.open(storage_key)` **once** inside an explicit `finally:` close guard. Uses `FormatDetector.detect_and_verify()` and wraps the forward stream in `PrefixedStreamReader` so neither storage nor `PDFProcessor` / `ImageProcessor` re-opens the object. Reconciles detected format against `registry.get_processor_for_format(detected_format)`.
+5. **Bounded Result Validation & Safe Persistence**: Validates `ProcessingResult` size (`<= context.limits.max_result_size_bytes`, default 32 MiB) without silent truncation, runs path/secret leak checks, and persists `SUCCEEDED` or `PARTIAL_SUCCESS` JSONB results via `ProcessingLifecycleService.complete_execution()`.
+6. **Uncertain-Commit Reconciliation (`_reconcile_completion_commit`)**: If `complete_execution()` raises after attempting commit (e.g., dropped connection or ambiguous DB failure), opens a fresh session to inspect whether the terminal payload and timestamps already landed on disk (`SUCCEEDED` / `PARTIAL_SUCCESS`) before recording failure.
+7. **Retrieval Helpers**: `get_execution()`, `get_execution_result()`, and `list_document_executions()` provide structured access to persisted execution records and validated JSONB payloads.
+
+### B. Transaction Boundaries, Locking & Cancellation Safety
+
+- **No Locks Held Across I/O or CPU Work**: Database sessions and row locks exist strictly within the short metadata, `pending`, `running`, `complete`, `fail`, and `cancel` transactions. Storage chunk reads, magic-byte inspection, disk spooling, and thread-pool parsing execute with zero active DB connections or row locks held.
+- **Canonical Lock Ordering (`Document` -> `DocumentProcessing`)**: Matches `DocumentService.delete_document()` and PostgreSQL `ON DELETE CASCADE` foreign keys: `ProcessingOrchestrator` (and `ProcessingLifecycleService` transitions) always lock the parent `documents` row (`SELECT ... FOR UPDATE`) before locking `document_processings`, preventing AB/BA deadlock cycles during concurrent `delete_document()` calls.
+- **Cancellation & Secondary Error Preservation**: Cancellation at any orchestration boundary invokes `asyncio.shield`-protected `_handle_cancellation()` to persist `CANCELLED` (or re-verify terminal immutability trigger `0014` if already terminal/deleted) while preserving original `asyncio.CancelledError`. Error mapping (`map_exception_to_error_details()`) scrubs filesystem paths before persisting `error_code` and `error_message`, and secondary DB failures during error persistence log warnings without masking the primary processing exception.
+
+### C. Application Runtime Ownership & Temp-File Cleanup Hardening
+
+- **`ProcessingRuntime` & FastAPI `lifespan`**: `app/main.py` initializes `ProcessingRuntime.from_settings(settings)` at startup (`app.state.processing_runtime`), owning one `ProcessorRegistry`, one shared `ParserCapacityLimiter`, and one single `ThreadPoolExecutor` shared across `PDFProcessor` and `ImageProcessor`. During application shutdown, `lifespan` runs `await processing_runtime.shutdown(wait=True, cancel_futures=True)` via `asyncio.to_thread(...)` so waiting on active worker threads never stalls the asyncio event loop.
+- **Temp-File Cleanup Hardening (`_runtime.py`)**: `_safe_unlink()` returns a boolean indicating actual removal and records stubborn/locked paths into a bounded retry buffer (`MAX_DEFERRED_CLEANUP_PATHS = 256`); `_AsyncSpoolingTempFile.cleanup()` marks `_unlinked = True` only on confirmed removal; `ProcessingRuntime.shutdown()` invokes `drain_deferred_temp_cleanups()` after worker threads join.
+
+---
+
+## 11. Deferred Work
 
 The following capabilities are intentionally deferred to subsequent roadmap phases:
-- **Phase 4.5**: Processing orchestration service, result persistence wiring, and API endpoints (including FastAPI `lifespan` `close()` integration for registered processors).
+- **Phase 4.6**: FastAPI processing API endpoints (triggering runs, status polling, history listing, and result retrieval over HTTP).
 - **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis/ARQ) with OS-level worker isolation.
 - **Phase 10**: AI-based document analysis and OCR pipelines (Tesseract / vision models).

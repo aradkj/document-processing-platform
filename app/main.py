@@ -12,6 +12,7 @@ from app.api.v1 import api_v1_router
 from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.db.session import close_engine
+from app.processing.runtime import ProcessingRuntime
 from app.storage import create_storage_backend
 
 logger = logging.getLogger(__name__)
@@ -39,10 +40,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         raise
     app.state.storage = storage
     logger.info("Storage backend '%s' initialized successfully", settings.STORAGE_BACKEND)
+
+    processing_runtime = ProcessingRuntime.from_settings(settings)
+    app.state.processing_runtime = processing_runtime
+    logger.info(
+        "Processing runtime initialized (max_active=%d, max_queued=%d, max_orchestrations=%d)",
+        processing_runtime.limiter.max_active,
+        processing_runtime.limiter.max_queued,
+        processing_runtime.max_concurrent_orchestrations,
+    )
     try:
         yield
     finally:
         logger.info("Application shutting down, closing resources...")
+        try:
+            await processing_runtime.shutdown(wait=True, cancel_futures=True)
+        except Exception as exc:
+            logger.error("Error shutting down processing runtime: %s", exc)
         try:
             await storage.close()
         except Exception as exc:

@@ -76,6 +76,14 @@ from app.services.processing_lifecycle import (
     ProcessingTerminalStateError,
     ProcessingValidationError,
 )
+from app.services.processing_orchestrator import (
+    OrchestrationOutcome,
+    ProcessingOrchestrationError,
+    ProcessingOrchestrator,
+    ResultPersistenceError,
+    ResultValidationError,
+    StorageAccessOrchestrationError,
+)
 
 __all__ = [
     "DefaultRoleNotFoundError",
@@ -98,6 +106,7 @@ __all__ = [
     "InvalidProcessingTransitionError",
     "InvalidRefreshTokenError",
     "InvalidVerificationTokenError",
+    "OrchestrationOutcome",
     "PasswordResetError",
     "ProcessingAlreadyCompletedError",
     "ProcessingConcurrencyError",
@@ -105,8 +114,13 @@ __all__ = [
     "ProcessingExecutionNotFoundError",
     "ProcessingLifecycleError",
     "ProcessingLifecycleService",
+    "ProcessingOrchestrationError",
+    "ProcessingOrchestrator",
     "ProcessingTerminalStateError",
     "ProcessingValidationError",
+    "ResultPersistenceError",
+    "ResultValidationError",
+    "StorageAccessOrchestrationError",
     "UnsupportedFileTypeError",
     "UploadSizeExceededError",
     "UserAlreadyVerifiedError",

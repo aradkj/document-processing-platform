@@ -90,6 +90,7 @@ class ProcessingLimits:
     max_pages: int = 1_000
     max_image_pixels: int = 50_000_000  # 50 MP
     max_metadata_size_bytes: int = 65_536  # 64 KiB
+    max_result_size_bytes: int = 33_554_432  # 32 MiB
 
     def __post_init__(self) -> None:
         """Enforce positive and valid boundary constraints for processing limits."""
@@ -105,6 +106,8 @@ class ProcessingLimits:
             raise ValueError("max_image_pixels must be strictly positive.")
         if self.max_metadata_size_bytes <= 0:
             raise ValueError("max_metadata_size_bytes must be strictly positive.")
+        if self.max_result_size_bytes <= 0:
+            raise ValueError("max_result_size_bytes must be strictly positive.")
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> ProcessingLimits:
@@ -121,4 +124,5 @@ class ProcessingLimits:
             max_pages=settings.PROCESSING_MAX_PAGES,
             max_image_pixels=settings.PROCESSING_MAX_IMAGE_PIXELS,
             max_metadata_size_bytes=settings.PROCESSING_MAX_METADATA_SIZE_BYTES,
+            max_result_size_bytes=settings.PROCESSING_MAX_RESULT_SIZE_BYTES,
         )

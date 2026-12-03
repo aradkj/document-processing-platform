@@ -23,6 +23,10 @@ from app.processing.exceptions import (
 logger = logging.getLogger(__name__)
 
 STREAM_CHUNK_SIZE = 65536  # 64 KiB read chunks
+MAX_DEFERRED_CLEANUP_PATHS = 256  # Bounded tracker for failed unlink retries
+
+_deferred_cleanup_lock = threading.Lock()
+_deferred_cleanup_paths: set[str] = set()
 
 try:
     from app.core.config import get_settings
@@ -33,6 +37,42 @@ try:
 except Exception:
     DEFAULT_MAX_ACTIVE_PARSERS = 4
     DEFAULT_MAX_QUEUED_PARSERS = 16
+
+
+def _record_deferred_cleanup(path: str) -> None:
+    """Record a failed temp-file unlink path for bounded deferred retry."""
+    with _deferred_cleanup_lock:
+        if len(_deferred_cleanup_paths) >= MAX_DEFERRED_CLEANUP_PATHS:
+            # Drop oldest arbitrary element to keep set strictly memory-bounded
+            _deferred_cleanup_paths.pop()
+        _deferred_cleanup_paths.add(path)
+
+
+def get_deferred_cleanup_count() -> int:
+    """Return number of temp paths currently awaiting deferred cleanup retry."""
+    with _deferred_cleanup_lock:
+        return len(_deferred_cleanup_paths)
+
+
+def drain_deferred_temp_cleanups() -> tuple[int, int]:
+    """Retry unlinking any previously locked/failed temp files.
+
+    Returns:
+        tuple[cleaned_count, remaining_failed_count]
+    """
+    with _deferred_cleanup_lock:
+        candidates = list(_deferred_cleanup_paths)
+
+    cleaned = 0
+    for path in candidates:
+        if _safe_unlink(path, record_on_failure=False):
+            with _deferred_cleanup_lock:
+                _deferred_cleanup_paths.discard(path)
+            cleaned += 1
+
+    with _deferred_cleanup_lock:
+        remaining = len(_deferred_cleanup_paths)
+    return cleaned, remaining
 
 
 def _sync_write(file_obj: Any, data: bytes) -> None:
@@ -48,16 +88,30 @@ def _sync_flush_and_close(file_obj: Any) -> None:
         file_obj.close()
 
 
-def _safe_unlink(path: str) -> None:
-    """Safely unlink a file path, logging a sanitized warning if deletion fails."""
+def _safe_unlink(path: str, *, record_on_failure: bool = True) -> bool:
+    """Safely unlink a file path and communicate whether deletion succeeded.
+
+    Returns True if the file was unlinked or was already missing; returns False if
+    deletion failed due to an OSError (e.g. Windows file lock or permission error)
+    and logs a sanitized diagnostic without exposing the full directory path.
+    """
     try:
-        if os.path.exists(path):
-            os.unlink(path)
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return True
     except OSError as exc:
+        basename = os.path.basename(path)
         logger.warning(
-            "Failed to delete temporary file: %s",
+            "Failed to delete temporary file (file=%s, error_type=%s, errno=%s): %s",
+            basename,
+            type(exc).__name__,
+            getattr(exc, "errno", None),
             _sanitize_message(str(exc)),
         )
+        if record_on_failure:
+            _record_deferred_cleanup(path)
+        return False
 
 
 def _truncate_utf8_bytes(s: str, max_bytes: int) -> str:
@@ -133,8 +187,13 @@ class _AsyncSpoolingTempFile:
         finally:
             self._active_task = None
 
-    async def cleanup(self) -> None:
-        """Safely ensure worker task is finished, close the file handle, and unlink the path."""
+    async def cleanup(self) -> bool:
+        """Ensure worker task finishes, close FD, and unlink temp file.
+
+        Returns True when the temporary file is confirmed absent or unlinked.
+        If deletion fails (e.g. Windows file lock), `_unlinked` remains False so
+        subsequent calls or deferred cleanup can retry cleanly.
+        """
         if self._active_task and not self._active_task.done():
             await self._wait_task_uninterruptible(self._active_task)
 
@@ -144,8 +203,11 @@ class _AsyncSpoolingTempFile:
             self._is_closed = True
 
         if not self._unlinked:
-            _safe_unlink(self.path)
-            self._unlinked = True
+            unlinked = _safe_unlink(self.path)
+            self._unlinked = unlinked
+            return unlinked
+
+        return True
 
     def _sync_safe_close(self) -> None:
         try:

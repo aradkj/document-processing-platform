@@ -121,6 +121,7 @@ def test_processing_limits_defaults_and_validation() -> None:
     assert limits.max_pages == 1_000
     assert limits.max_image_pixels == 50_000_000
     assert limits.max_metadata_size_bytes == 65_536
+    assert limits.max_result_size_bytes == 33_554_432
 
 
 @pytest.mark.parametrize(
@@ -134,6 +135,8 @@ def test_processing_limits_defaults_and_validation() -> None:
         ("max_pages", 0),
         ("max_image_pixels", 0),
         ("max_metadata_size_bytes", 0),
+        ("max_result_size_bytes", 0),
+        ("max_result_size_bytes", -10),
     ],
 )
 def test_processing_limits_boundary_rejection(field: str, bad_value: int | float) -> None:
@@ -152,6 +155,7 @@ def test_processing_limits_from_settings() -> None:
         PROCESSING_MAX_PAGES=500,
         PROCESSING_MAX_IMAGE_PIXELS=25_000_000,
         PROCESSING_MAX_METADATA_SIZE_BYTES=32_768,
+        PROCESSING_MAX_RESULT_SIZE_BYTES=16_777_216,
     )
     limits = ProcessingLimits.from_settings(settings)
     assert limits.max_input_size_bytes == 15_000_000
@@ -160,3 +164,4 @@ def test_processing_limits_from_settings() -> None:
     assert limits.max_pages == 500
     assert limits.max_image_pixels == 25_000_000
     assert limits.max_metadata_size_bytes == 32_768
+    assert limits.max_result_size_bytes == 16_777_216

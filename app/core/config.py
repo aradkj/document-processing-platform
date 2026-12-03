@@ -231,6 +231,18 @@ class Settings(BaseSettings):
         le=256,
         description="Maximum queued PDF parser jobs before rejecting with capacity exceeded",
     )
+    PROCESSING_MAX_RESULT_SIZE_BYTES: int = Field(
+        default=33554432,  # 32 MiB
+        ge=1024,
+        le=134217728,  # 128 MiB
+        description="Maximum serialized JSONB payload size in bytes for persisted ProcessingResult",
+    )
+    PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        description="Maximum concurrent in-process processing orchestration workflows",
+    )
 
     def __init__(self, _env_file: str | None = ".env", **values: Any) -> None:
         """Initialize settings with optional env_file override."""

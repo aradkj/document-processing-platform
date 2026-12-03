@@ -26,9 +26,10 @@ Phase 4.4 delivers a production-oriented, decoupled, resource-bounded **Image Pr
 ## B. Initial Repository State
 
 - **Branch:** `main`
-- **Baseline `HEAD`:** `5bd935d80ed118843a5b78b9772fb050d2b54dfe` (`feat(processing): implement processing data model and lifecycle management (Phase 4.2)`), matching `origin/main` and `git ls-remote origin`.
-- **Previous Phase Status:** Phase 4.1 committed (`ffe0950`); Phase 4.2 committed (`5bd935d`); Phase 4.3 present in local working tree and verified.
-- **Existing Local Modifications Preserved:** All prior local modifications (`.env.example`, `README.md`, `app/core/config.py`, `app/processing/__init__.py`, `docs/processing-architecture.md`, `pyproject.toml`, `app/processing/processors/`, `tests/unit/test_pdf_processor.py`, `tests/integration/test_pdf_processing_integration.py`) were preserved intact.
+- **Original Baseline `HEAD` (prior to Phase 4.3/4.4 commit):** `5bd935d80ed118843a5b78b9772fb050d2b54dfe` (`feat(processing): implement processing data model and lifecycle management (Phase 4.2)`).
+- **Previous Phase Status:** Phase 4.1 committed (`ffe0950`); Phase 4.2 committed (`5bd935d`); Phase 4.3 and Phase 4.4 were implemented together in the local working tree and subsequently committed and pushed.
+- **Pushed Commit & Synchronized Remote `HEAD`:** `9d6522d9c47ea82e1e4deb5138a7d5caa2792a8f` (`feat(processing): implement secure PDF and image processing engines (Phase 4.3 & 4.4)`).
+- **Existing Local Modifications Preserved:** All prior local modifications (`.env.example`, `README.md`, `app/core/config.py`, `app/processing/__init__.py`, `docs/processing-architecture.md`, `pyproject.toml`, `app/processing/processors/`, `tests/unit/test_pdf_processor.py`, `tests/integration/test_pdf_processing_integration.py`) were preserved intact and committed in `9d6522d`.
 
 ---
 
@@ -134,19 +135,19 @@ Phase 4.4 delivers a production-oriented, decoupled, resource-bounded **Image Pr
 
 1. **Native Codec Execution Boundary:** Pillow decodes image headers and compressed frames using bundled C libraries inside a worker thread; process-level `RLIMIT`/cgroup sandboxing belongs to Phase 5 distributed workers.
 2. **Thread Timeout Non-Killability:** CPython cannot terminate an active worker thread mid-decode upon asyncio timeout; capacity slots stay occupied until thread exit.
-3. **Unintegrated FastAPI `lifespan` Teardown:** Processors registered via `register_builtin_processors()` create a shared `ThreadPoolExecutor` that Phase 4.5 orchestration / FastAPI lifespan will cleanly wire into startup/shutdown.
+3. **Unintegrated FastAPI `lifespan` Teardown (Resolved in Phase 4.5):** Processors registered via `register_builtin_processors()` created a shared `ThreadPoolExecutor`; Phase 4.5 introduced `ProcessingRuntime` in FastAPI `lifespan` for startup/shutdown teardown.
 4. **Windows Symlink Storage Skips:** 8 storage symlink/`dir_fd` unit tests skip on Windows privilege configurations and require Linux/CI containers for execution.
-5. **Uncommitted Working Tree:** Phase 4.3 and Phase 4.4 changes remain uncommitted in the local workspace per Git-safety constraints.
+5. **Cleanup Observability Carry-Forward (Resolved in Phase 4.5):** During Phase 4.4, `_safe_unlink()` logged cleanup `OSError`s without returning boolean success to `_AsyncSpoolingTempFile.cleanup()`; hardened in Phase 4.5.
 
 ---
 
-## I. Git State
+## I. Git State (Post-Commit History Update)
 
-- **Final Branch:** `main`
-- **Final `HEAD`:** `5bd935d80ed118843a5b78b9772fb050d2b54dfe`
-- **Modified Tracked Files:** `.env.example`, `README.md`, `app/core/config.py`, `app/processing/__init__.py`, `docs/processing-architecture.md`, `pyproject.toml`
-- **Untracked Files / Directories:** `app/processing/processors/` (`__init__.py`, `_runtime.py`, `image.py`, `pdf.py`), `tests/integration/test_image_processing_integration.py`, `tests/integration/test_pdf_processing_integration.py`, `tests/unit/test_image_processor.py`, `tests/unit/test_pdf_processor.py`, `PHASE_4_4_IMAGE_PROCESSING_FINAL_REPORT.md`
-- **Git Safety Confirmation:** All changes remain uncommitted; no staging, commit, push, reset, clean, or destructive Git operation was performed.
+- **Branch:** `main`
+- **Original Baseline `HEAD` Before Phase 4.3/4.4:** `5bd935d80ed118843a5b78b9772fb050d2b54dfe`
+- **Pushed Phase 4.3/4.4 Commit & Remote `origin/main` `HEAD`:** `9d6522d9c47ea82e1e4deb5138a7d5caa2792a8f` (`feat(processing): implement secure PDF and image processing engines (Phase 4.3 & 4.4)`)
+- **Files Committed in `9d6522d`:** `.env.example`, `README.md`, `app/core/config.py`, `app/processing/__init__.py`, `docs/processing-architecture.md`, `pyproject.toml`, `app/processing/processors/__init__.py`, `app/processing/processors/_runtime.py`, `app/processing/processors/image.py`, `app/processing/processors/pdf.py`, `tests/integration/test_image_processing_integration.py`, `tests/integration/test_pdf_processing_integration.py`, `tests/unit/test_image_processor.py`, `tests/unit/test_pdf_processor.py`, `PHASE_4_4_IMAGE_PROCESSING_FINAL_REPORT.md`
+- **Note on Report Timeline:** As originally written prior to `git push`, this report described the pre-commit local working tree; Section B and Section I were updated in Phase 4.5 to accurately distinguish the original baseline (`5bd935d`) from the actual pushed commit (`9d6522d`).
 
 ---
 

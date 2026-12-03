@@ -113,3 +113,15 @@ class ProcessorExecutionError(ProcessingError):
     """Raised when an internal error occurs during processor execution."""
 
     code = "PROCESSOR_EXECUTION_ERROR"
+
+
+class OrchestrationCapacityExceededError(ProcessingResourceLimitExceededError):
+    """Raised when in-process orchestration concurrency ceiling is exhausted."""
+
+    code = "ORCHESTRATION_CAPACITY_EXCEEDED"
+
+
+class OrchestrationShutdownError(ProcessorExecutionError):
+    """Raised when work is submitted after processing runtime shutdown has begun."""
+
+    code = "ORCHESTRATION_SHUTDOWN"
