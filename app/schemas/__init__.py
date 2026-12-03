@@ -19,15 +19,29 @@ from app.schemas.auth import (
     VerifyEmailResponse,
 )
 from app.schemas.document import DocumentResponse, PaginatedDocumentResponse
+from app.schemas.processing import (
+    PaginatedProcessingExecutionResponse,
+    ProcessingErrorDetail,
+    ProcessingErrorResponse,
+    ProcessingExecutionResponse,
+    ProcessingPageResultResponse,
+    ProcessingResultResponse,
+)
 
 __all__ = [
     "DocumentResponse",
     "LogoutResponse",
     "PaginatedDocumentResponse",
+    "PaginatedProcessingExecutionResponse",
     "PasswordResetConfirmRequest",
     "PasswordResetConfirmResponse",
     "PasswordResetRequest",
     "PasswordResetRequestResponse",
+    "ProcessingErrorDetail",
+    "ProcessingErrorResponse",
+    "ProcessingExecutionResponse",
+    "ProcessingPageResultResponse",
+    "ProcessingResultResponse",
     "RefreshTokenRequest",
     "ResendVerificationResponse",
     "TokenResponse",

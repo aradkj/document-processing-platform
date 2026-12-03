@@ -487,14 +487,29 @@ Phase 4.5 introduces `ProcessingOrchestrator` (`app/services/processing_orchestr
 
 ### C. Application Runtime Ownership & Temp-File Cleanup Hardening
 
-- **`ProcessingRuntime` & FastAPI `lifespan`**: `app/main.py` initializes `ProcessingRuntime.from_settings(settings)` at startup (`app.state.processing_runtime`), owning one `ProcessorRegistry`, one shared `ParserCapacityLimiter`, and one single `ThreadPoolExecutor` shared across `PDFProcessor` and `ImageProcessor`. During application shutdown, `lifespan` runs `await processing_runtime.shutdown(wait=True, cancel_futures=True)` via `asyncio.to_thread(...)` so waiting on active worker threads never stalls the asyncio event loop.
+- **`ProcessingRuntime` & Multi-Stage Shutdown (`app/processing/runtime.py`, `app/main.py`)**: `app/main.py` initializes `ProcessingRuntime.from_settings(settings)` at startup (`app.state.processing_runtime`), owning one `ProcessorRegistry`, one shared `ParserCapacityLimiter`, and one single `ThreadPoolExecutor` shared across `PDFProcessor` and `ImageProcessor`. Every active workflow is tracked via `acquire_orchestration_slot()` (`_active_tasks` + `_active_orchestrations`). During shutdown (`ProcessingRuntime.shutdown()`):
+  1. New orchestrations are rejected immediately (`_is_shutdown = True` -> `OrchestrationShutdownError`).
+  2. Active orchestrations receive a bounded graceful drain window (`drain_timeout`).
+  3. If `drain_timeout` expires while workflows remain active, Stage 2 triggers `ParserCapacityLimiter.abort_waiting()`, cancels tracked active tasks, and waits up to `cancel_grace_timeout` for reader cleanup and shielded DB cancellation persistence. If any workflow still refuses to terminate, `shutdown()` raises `OrchestrationShutdownError(code="RUNTIME_SHUTDOWN_INCOMPLETE")` and `lifespan()` skips `storage.close()` / `close_engine()` while dependencies remain in use.
+  4. Once `_active_orchestrations == 0`, `self._limiter.shutdown(...)` runs off the event loop via `asyncio.to_thread(...)`, propagating any executor shutdown error while still closing storage and DB engine cleanly.
 - **Temp-File Cleanup Hardening (`_runtime.py`)**: `_safe_unlink()` returns a boolean indicating actual removal and records stubborn/locked paths into a bounded retry buffer (`MAX_DEFERRED_CLEANUP_PATHS = 256`); `_AsyncSpoolingTempFile.cleanup()` marks `_unlinked = True` only on confirmed removal; `ProcessingRuntime.shutdown()` invokes `drain_deferred_temp_cleanups()` after worker threads join.
 
 ---
 
-## 11. Deferred Work
+## 11. Processing API Integration (Phase 4.6)
+
+Phase 4.6 exposes `ProcessingOrchestrator` via authenticated REST endpoints mounted under `/api/v1/documents` ([app/api/v1/processing.py](file:///c:/docker/OCR/app/api/v1/processing.py)) without duplicating lifecycle logic in route handlers:
+
+- **`POST /api/v1/documents/{document_id}/processing`**: Verifies JWT authentication (`get_current_user`) and document ownership (`404` on missing/foreign, `409` on pending deletion), immediately closes the pre-check DB transaction so no idle connection spans parsing, and delegates to `orchestrator.process_document(document_id)`. Executes synchronously inline and returns `200 OK` (`ProcessingExecutionResponse`). Repeated or concurrent calls create distinct execution attempts in `document_processings`. Client disconnect propagates `asyncio.CancelledError` into `ProcessingOrchestrator`, persisting `cancelled` cleanly.
+- **`GET /api/v1/documents/{document_id}/processing`**: Owner-scoped paginated execution history (`1 <= limit <= 100`, `offset >= 0`, optional validated `status` filter), deterministically ordered `(created_at DESC, id DESC)`.
+- **`GET /api/v1/documents/{document_id}/processing/{execution_id}`**: Owner-scoped execution detail verifying both document ownership and `execution.document_id == document_id` (`get_execution_for_document`), preventing UUID-enumeration IDOR attacks (`404`).
+- **`GET /api/v1/documents/{document_id}/processing/{execution_id}/result`**: Owner-scoped result retrieval via `get_execution_result_for_document()`, re-validating JSONB through `ProcessingResult` and re-running internal leak checks (`_validate_no_internal_leaks`) before mapping into `ProcessingResultResponse` (`extra="forbid"`). Returns `409` (`PROCESSING_RESULT_NOT_READY` / `PROCESSING_RESULT_UNAVAILABLE`) for non-succeeded executions and `404` (`PROCESSING_RESULT_NOT_FOUND`) when missing.
+- **Centralized Error Mapping & Dependency Injection ([app/api/deps.py](file:///c:/docker/OCR/app/api/deps.py))**: `get_processing_runtime`, `get_processing_storage`, `get_db_session_factory`, and `get_processing_orchestrator` wire the application-owned `app.state.processing_runtime` (failing closed with `503` + `Retry-After` when missing or shutting down). `map_processing_exception_to_http()` translates domain, capacity (`429` + `Retry-After`), timeout (`504`), storage (`500`), and database (`500`) errors with `X-Correlation-ID` and sanitized messages.
+
+---
+
+## 12. Deferred Work
 
 The following capabilities are intentionally deferred to subsequent roadmap phases:
-- **Phase 4.6**: FastAPI processing API endpoints (triggering runs, status polling, history listing, and result retrieval over HTTP).
-- **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis/ARQ) with OS-level worker isolation.
+- **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis/ARQ) with asynchronous `202 Accepted` dispatch and OS-level worker isolation.
 - **Phase 10**: AI-based document analysis and OCR pipelines (Tesseract / vision models).

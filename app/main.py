@@ -12,6 +12,7 @@ from app.api.v1 import api_v1_router
 from app.core.config import get_settings
 from app.core.logging import setup_logging
 from app.db.session import close_engine
+from app.processing.exceptions import OrchestrationShutdownError, _sanitize_message
 from app.processing.runtime import ProcessingRuntime
 from app.storage import create_storage_backend
 
@@ -53,16 +54,53 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         logger.info("Application shutting down, closing resources...")
+        shutdown_error: Exception | None = None
         try:
             await processing_runtime.shutdown(wait=True, cancel_futures=True)
         except Exception as exc:
-            logger.error("Error shutting down processing runtime: %s", exc)
+            logger.error(
+                "Error shutting down processing runtime: %s",
+                _sanitize_message(str(exc)),
+            )
+            shutdown_error = exc
+
+        if processing_runtime.active_orchestrations > 0:
+            logger.critical(
+                "Skipping storage and database engine teardown because %d active "
+                "processing orchestration(s) did not terminate safely.",
+                processing_runtime.active_orchestrations,
+            )
+            if shutdown_error is not None:
+                raise shutdown_error
+            raise OrchestrationShutdownError(
+                "Processing runtime still has active orchestrations; cannot close dependencies.",
+                code="RUNTIME_SHUTDOWN_INCOMPLETE",
+            )
+
+        storage_error: Exception | None = None
         try:
             await storage.close()
         except Exception as exc:
-            logger.error("Error closing storage backend: %s", exc)
+            logger.error(
+                "Error closing storage backend: %s",
+                _sanitize_message(str(exc)),
+            )
+            storage_error = exc
         finally:
-            await close_engine()
+            try:
+                await close_engine()
+            except Exception as exc:
+                logger.error(
+                    "Error closing database engine: %s",
+                    _sanitize_message(str(exc)),
+                )
+                if shutdown_error is None and storage_error is None:
+                    raise
+
+        if shutdown_error is not None:
+            raise shutdown_error
+        if storage_error is not None:
+            raise storage_error
         logger.info("Application shutdown complete.")
 
 
@@ -80,6 +118,14 @@ OPENAPI_TAGS = [
         "description": (
             "Secure document upload, content-signature validation, bounded-memory streaming, "
             "and PostgreSQL metadata persistence."
+        ),
+    },
+    {
+        "name": "Processing",
+        "description": (
+            "Synchronous in-process document processing orchestration, execution history tracking, "
+            "and validated metadata/text result retrieval (Phase 4.6). Enforces document ownership "
+            "and bounded runtime concurrency."
         ),
     },
     {
@@ -102,6 +148,7 @@ authentication, and session management.
 * **Email Verification & Password Reset:** High-entropy single-use tokens with URL hash fragments.
 * **Anti-Enumeration Protection:** Uniform status codes and constant-time dummy hashing.
 * **Zero Secret Leakage:** Strict Pydantic response filtering preventing credential leaks.
+* **Synchronous Processing API (Phase 4.6):** Owner-scoped PDF/image execution and result API.
 """
 
 

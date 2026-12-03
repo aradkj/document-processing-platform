@@ -24,6 +24,7 @@ def test_openapi_schema_generation_and_metadata() -> None:
     tag_names = {tag["name"] for tag in schema.get("tags", [])}
     assert "Authentication" in tag_names
     assert "Documents" in tag_names
+    assert "Processing" in tag_names
     assert "Health" in tag_names
 
 
@@ -47,6 +48,10 @@ def test_openapi_all_routes_registered() -> None:
         ("/api/v1/auth/password-reset/request", "post"),
         ("/api/v1/auth/password-reset/confirm", "post"),
         ("/api/v1/documents", "post"),
+        ("/api/v1/documents/{document_id}/processing", "post"),
+        ("/api/v1/documents/{document_id}/processing", "get"),
+        ("/api/v1/documents/{document_id}/processing/{execution_id}", "get"),
+        ("/api/v1/documents/{document_id}/processing/{execution_id}/result", "get"),
     ]
 
     for route_path, method in expected_routes:
@@ -74,6 +79,10 @@ def test_openapi_security_requirements() -> None:
         ("/api/v1/auth/me", "patch"),
         ("/api/v1/auth/resend-verification", "post"),
         ("/api/v1/documents", "post"),
+        ("/api/v1/documents/{document_id}/processing", "post"),
+        ("/api/v1/documents/{document_id}/processing", "get"),
+        ("/api/v1/documents/{document_id}/processing/{execution_id}", "get"),
+        ("/api/v1/documents/{document_id}/processing/{execution_id}/result", "get"),
     ]
     for route_path, method in protected_ops:
         op = paths[route_path][method]
@@ -116,6 +125,10 @@ def test_openapi_schemas_never_expose_sensitive_fields() -> None:
         "ResendVerificationResponse",
         "PasswordResetRequestResponse",
         "PasswordResetConfirmResponse",
+        "ProcessingExecutionResponse",
+        "PaginatedProcessingExecutionResponse",
+        "ProcessingResultResponse",
+        "ProcessingErrorDetail",
     ]
 
     for name in response_schemas:
@@ -125,6 +138,7 @@ def test_openapi_schemas_never_expose_sensitive_fields() -> None:
         assert "hashed_password" not in properties
         assert "password" not in properties
         assert "secret" not in properties
+        assert "storage_key" not in properties
 
 
 def test_openapi_docs_endpoints_in_development() -> None:

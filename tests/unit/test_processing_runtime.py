@@ -17,12 +17,14 @@ from app.main import create_application, lifespan
 from app.processing.exceptions import (
     OrchestrationCapacityExceededError,
     OrchestrationShutdownError,
+    ParserLimiterShutdownError,
 )
 from app.processing.processors._runtime import (
     _AsyncSpoolingTempFile,
     _safe_unlink,
     drain_deferred_temp_cleanups,
     get_deferred_cleanup_count,
+    run_spooled_in_limited_executor,
 )
 from app.processing.processors.image import ImageProcessor
 from app.processing.processors.pdf import PDFProcessor
@@ -270,3 +272,321 @@ async def test_fastapi_lifespan_initializes_and_closes_isolated_processing_runti
     threads_after = {t.ident for t in threading.enumerate() if t.name.startswith("doc_parser_")}
     assert threads_after - threads_before == set()
     _ = tempfile.gettempdir()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_active_db_persistence_and_preserves_order(
+    tmp_path: Any,
+) -> None:
+    """Shutdown must wait until active DB/storage workflows exit before closing dependencies."""
+    events: list[str] = []
+    db_persist_entered = asyncio.Event()
+    allow_db_commit = asyncio.Event()
+    storage_closed = asyncio.Event()
+    engine_closed = asyncio.Event()
+
+    class FakeStorage:
+        async def initialize(self) -> None:
+            events.append("storage.initialize")
+
+        async def close(self) -> None:
+            events.append("storage.close")
+            storage_closed.set()
+
+    async def fake_close_engine() -> None:
+        events.append("engine.close")
+        engine_closed.set()
+
+    app = create_application()
+    fake_storage = FakeStorage()
+    rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+
+    with (
+        unittest.mock.patch("app.main.create_storage_backend", return_value=fake_storage),
+        unittest.mock.patch("app.main.ProcessingRuntime.from_settings", return_value=rt),
+        unittest.mock.patch("app.main.close_engine", side_effect=fake_close_engine),
+    ):
+        lifespan_cm = lifespan(app)
+        await lifespan_cm.__aenter__()
+
+        async def active_workflow_persisting_to_db() -> None:
+            async with rt.acquire_orchestration_slot():
+                db_persist_entered.set()
+                await allow_db_commit.wait()
+                events.append("workflow.db_commit_done")
+
+        wf_task = asyncio.create_task(active_workflow_persisting_to_db())
+        await db_persist_entered.wait()
+
+        # Trigger FastAPI lifespan exit (which calls runtime.shutdown -> storage.close -> engine)
+        exit_task = asyncio.create_task(lifespan_cm.__aexit__(None, None, None))
+        while not rt.is_shutdown:
+            await asyncio.sleep(0)
+
+        # Give exit_task a chance to settle onto graceful drain wait
+        await asyncio.sleep(0.02)
+        assert not storage_closed.is_set()
+        assert not engine_closed.is_set()
+        assert not rt.is_closed
+
+        # Complete DB commit -> only then can shutdown close executor, storage, and DB engine
+        allow_db_commit.set()
+        await wf_task
+        await exit_task
+
+    assert storage_closed.is_set()
+    assert engine_closed.is_set()
+    assert events.index("workflow.db_commit_done") < events.index("storage.close")
+    assert events.index("storage.close") < events.index("engine.close")
+    _ = tmp_path
+
+
+@pytest.mark.asyncio
+async def test_shutdown_while_parser_thread_executing_and_waiting_for_capacity() -> None:
+    """Test shutdown with both an active parser thread and a workflow queued for parser slot."""
+    rt = ProcessingRuntime(
+        max_active_parsers=1, max_queued_parsers=2, max_concurrent_orchestrations=4
+    )
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    queued_entered = asyncio.Event()
+    worker_unlinked_after_parse = threading.Event()
+
+    spool1 = _AsyncSpoolingTempFile(prefix="sd_t1_", suffix=".bin")
+    await spool1.write_chunk(b"worker-1-payload")
+    await spool1.flush_and_close()
+    spool1_path = spool1.path
+
+    spool2 = _AsyncSpoolingTempFile(prefix="sd_t2_", suffix=".bin")
+    await spool2.write_chunk(b"queued-2-payload")
+    await spool2.flush_and_close()
+    spool2_path = spool2.path
+
+    def blocking_worker(path: str) -> str:
+        worker_started.set()
+        release_worker.wait(timeout=5.0)
+        assert os.path.exists(path)
+        return "parsed"
+
+    async def wf1() -> str:
+        async with rt.acquire_orchestration_slot():
+            res = await run_spooled_in_limited_executor(rt.limiter, spool1, blocking_worker)
+            if not os.path.exists(spool1_path):
+                worker_unlinked_after_parse.set()
+            return res
+
+    async def wf2_queued() -> str:
+        async with rt.acquire_orchestration_slot():
+            queued_entered.set()
+            return await run_spooled_in_limited_executor(rt.limiter, spool2, lambda p: "never")
+
+    t1 = asyncio.create_task(wf1())
+    await asyncio.to_thread(worker_started.wait, 5.0)
+
+    t2 = asyncio.create_task(wf2_queued())
+    await queued_entered.wait()
+    while rt.limiter.queued_count < 1:
+        await asyncio.sleep(0)
+
+    # Initiate shutdown with short drain_timeout -> Stage 2 aborts queue & cancels wf1/wf2
+    sd_task = asyncio.create_task(
+        rt.shutdown(wait=True, cancel_futures=True, drain_timeout=0.02, cancel_grace_timeout=5.0)
+    )
+    # Wait deterministically until Stage 2 triggers abort_waiting()
+    while not rt.limiter.is_shutdown:
+        await asyncio.sleep(0)
+
+    # Queued wf2 unblocks immediately without ever executing its worker, while worker 1 runs
+    r2 = (await asyncio.gather(t2, return_exceptions=True))[0]
+    assert isinstance(r2, (asyncio.CancelledError, ParserLimiterShutdownError))
+    assert not os.path.exists(spool2_path)
+    assert os.path.exists(spool1_path)
+    assert rt.is_closed is False
+
+    # Release worker 1 -> Stage 3 joins ThreadPoolExecutor cleanly and finishes shutdown
+    release_worker.set()
+    await sd_task
+
+    assert rt.is_closed is True
+    assert rt.active_orchestrations == 0
+    assert rt.limiter.queued_count == 0
+    assert not os.path.exists(spool1_path)
+    r1 = (await asyncio.gather(t1, return_exceptions=True))[0]
+    assert isinstance(r1, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_timeout_cancels_active_workflows_and_rejects_hung_tasks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Explicit forced-abort must cancel timed-out workflows or fail without closing deps."""
+    rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+    cancel_cleanup_ran = asyncio.Event()
+    entered_cancellable = asyncio.Event()
+
+    async def cancellable_wf() -> None:
+        async with rt.acquire_orchestration_slot():
+            entered_cancellable.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancel_cleanup_ran.set()
+                raise
+
+    task = asyncio.create_task(cancellable_wf())
+    await entered_cancellable.wait()
+
+    with caplog.at_level(logging.WARNING):
+        await rt.shutdown(
+            wait=True,
+            cancel_futures=True,
+            drain_timeout=0.02,
+            cancel_grace_timeout=2.0,
+        )
+
+    assert cancel_cleanup_ran.is_set()
+    assert rt.active_orchestrations == 0
+    assert rt.is_closed is True
+    assert any("initiating forced cancellation" in r.message for r in caplog.records)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Now verify uninterruptible workflow past cancel_grace_timeout prevents premature teardown
+    rt2 = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+    entered_stubborn = asyncio.Event()
+    release_stubborn = asyncio.Event()
+    events: list[str] = []
+
+    class FakeStorage:
+        async def initialize(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            events.append("storage.close")
+
+    async def fake_close_engine() -> None:
+        events.append("engine.close")
+
+    async def uninterruptible_wf() -> None:
+        async with rt2.acquire_orchestration_slot():
+            entered_stubborn.set()
+            while not release_stubborn.is_set():
+                try:
+                    await release_stubborn.wait()
+                except asyncio.CancelledError:
+                    # Simulate non-cancellable I/O/cleanup exceeding grace window
+                    await asyncio.sleep(0.05)
+
+    stubborn_task = asyncio.create_task(uninterruptible_wf())
+    await entered_stubborn.wait()
+
+    app = create_application()
+    with (
+        unittest.mock.patch("app.main.create_storage_backend", return_value=FakeStorage()),
+        unittest.mock.patch("app.main.ProcessingRuntime.from_settings", return_value=rt2),
+        unittest.mock.patch("app.main.close_engine", side_effect=fake_close_engine),
+    ):
+        cm = lifespan(app)
+        await cm.__aenter__()
+
+        async def _trigger_short_sd(*, wait: bool = True, cancel_futures: bool = True) -> None:
+            await type(rt2).shutdown(
+                rt2,
+                wait=wait,
+                cancel_futures=cancel_futures,
+                drain_timeout=0.01,
+                cancel_grace_timeout=0.02,
+            )
+
+        with (
+            unittest.mock.patch.object(rt2, "shutdown", side_effect=_trigger_short_sd),
+            pytest.raises(OrchestrationShutdownError, match="did not terminate"),
+        ):
+            await cm.__aexit__(None, None, None)
+
+        # CRITICAL INVARIANT: Storage and DB engine were NOT closed while workflow stayed active
+        assert events == []
+        assert rt2.is_closed is False
+
+    release_stubborn.set()
+    await stubborn_task
+    # Retrying shutdown once stubborn workflow exits now succeeds cleanly
+    await rt2.shutdown(wait=True, cancel_futures=True)
+    assert rt2.is_closed is True
+
+
+@pytest.mark.asyncio
+async def test_concurrent_repeated_shutdown_and_executor_error_handling() -> None:
+    """Test concurrent shutdown serialization, error propagation, and lifespan safety."""
+    rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+    close_calls = 0
+
+    def failing_then_ok_shutdown(*, wait: bool = True, cancel_futures: bool = True) -> None:
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls == 1:
+            raise RuntimeError("executor teardown failure")
+        type(rt.limiter).shutdown(rt.limiter, wait=wait, cancel_futures=cancel_futures)
+
+    events: list[str] = []
+
+    class FakeStorage:
+        async def initialize(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            events.append("storage.close")
+
+    async def fake_close_engine() -> None:
+        events.append("engine.close")
+
+    app = create_application()
+    with (
+        unittest.mock.patch("app.main.create_storage_backend", return_value=FakeStorage()),
+        unittest.mock.patch("app.main.ProcessingRuntime.from_settings", return_value=rt),
+        unittest.mock.patch("app.main.close_engine", side_effect=fake_close_engine),
+        unittest.mock.patch.object(rt.limiter, "shutdown", side_effect=failing_then_ok_shutdown),
+    ):
+        cm = lifespan(app)
+        await cm.__aenter__()
+        # Zero active orchestrations + executor error -> storage/DB STILL close AND error propagates
+        with pytest.raises(RuntimeError, match="executor teardown failure"):
+            await cm.__aexit__(None, None, None)
+
+    assert events == ["storage.close", "engine.close"]
+    assert rt.is_closed is False  # Failed executor shutdown did not falsely mark closed
+
+    # Retry concurrent shutdown calls -> serializes and closes executor exactly once
+    await asyncio.gather(rt.shutdown(), rt.shutdown())
+    assert rt.is_closed is True
+
+
+@pytest.mark.asyncio
+async def test_cancellation_of_shutdown_preserves_state_and_allows_retry() -> None:
+    """Cancelling an in-progress graceful drain cancels shutdown cleanly without marking closed."""
+    rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wf() -> None:
+        async with rt.acquire_orchestration_slot():
+            entered.set()
+            await release.wait()
+
+    wf_task = asyncio.create_task(wf())
+    await entered.wait()
+
+    sd_task = asyncio.create_task(rt.shutdown(drain_timeout=5.0))
+    while not rt.is_shutdown:
+        await asyncio.sleep(0)
+
+    sd_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sd_task
+
+    assert rt.is_closed is False
+    assert rt.is_shutdown is True
+    release.set()
+    await wf_task
+    await rt.shutdown()
+    assert rt.is_closed is True

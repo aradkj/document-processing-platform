@@ -11,7 +11,7 @@ import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -20,7 +20,6 @@ from app.db.models.document import Document
 from app.db.models.document_processing import DocumentProcessing, ProcessingLifecycleStatus
 from app.processing.base import BaseProcessor
 from app.processing.context import ProcessingContext
-from app.processing.detector import FormatDetector
 from app.processing.exceptions import (
     InvalidProcessingInputError,
     ProcessingError,
@@ -48,6 +47,9 @@ from app.services.processing_lifecycle import (
 )
 from app.storage.base import StorageBackend, StoredObjectReader
 from app.storage.exceptions import StorageError, StorageObjectNotFoundError
+
+if TYPE_CHECKING:
+    from app.processing.detector import FormatDetector
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,24 @@ class StorageAccessOrchestrationError(ProcessingOrchestrationError):
     """Raised when storage retrieval fails during orchestrated processing."""
 
     code = "STORAGE_BACKEND_ERROR"
+
+
+class ProcessingResultNotReadyError(ProcessingOrchestrationError):
+    """Raised when retrieving results for a pending or running execution."""
+
+    code = "PROCESSING_RESULT_NOT_READY"
+
+
+class ProcessingResultUnavailableError(ProcessingOrchestrationError):
+    """Raised when retrieving results for a failed or cancelled execution."""
+
+    code = "PROCESSING_RESULT_UNAVAILABLE"
+
+
+class ProcessingResultNotFoundError(ProcessingOrchestrationError):
+    """Raised when a completed execution has no stored result payload."""
+
+    code = "PROCESSING_RESULT_NOT_FOUND"
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,7 +226,12 @@ class ProcessingOrchestrator:
         self._registry = resolved_registry
         self._limits_provider = limits_provider or ProcessingLimits.from_settings
         self._lifecycle = lifecycle_service or ProcessingLifecycleService()
-        self._detector = detector or FormatDetector()
+        if detector is not None:
+            self._detector = detector
+        else:
+            from app.processing.detector import FormatDetector
+
+            self._detector = FormatDetector()
         self._stage_hook = _stage_hook
 
     async def _emit_stage(self, stage: str, execution_id: uuid.UUID | None = None) -> None:
@@ -788,6 +813,21 @@ class ProcessingOrchestrator:
         async with self._session_factory() as session:
             return await self._lifecycle.get_execution(session, execution_id)
 
+    async def get_execution_for_document(
+        self,
+        *,
+        document_id: uuid.UUID,
+        execution_id: uuid.UUID,
+    ) -> DocumentProcessing | None:
+        """Retrieve a processing execution only if it belongs to the specified document."""
+        async with self._session_factory() as session:
+            stmt = select(DocumentProcessing).where(
+                DocumentProcessing.id == execution_id,
+                DocumentProcessing.document_id == document_id,
+            )
+            res = await session.execute(stmt)
+            return res.scalar_one_or_none()
+
     async def get_execution_result(self, execution_id: uuid.UUID) -> ProcessingResult | None:
         """Retrieve and validate the persisted ProcessingResult payload for an execution."""
         execution = await self.get_execution(execution_id)
@@ -798,6 +838,73 @@ class ProcessingOrchestrator:
         if execution.result is None:
             return None
         return ProcessingResult.model_validate(execution.result)
+
+    async def get_execution_result_for_document(
+        self,
+        *,
+        document_id: uuid.UUID,
+        execution_id: uuid.UUID,
+    ) -> tuple[DocumentProcessing, ProcessingResult]:
+        """Retrieve, validate, and leak-check persisted results scoped to document_id."""
+        async with self._session_factory() as session:
+            stmt = select(DocumentProcessing).where(
+                DocumentProcessing.id == execution_id,
+                DocumentProcessing.document_id == document_id,
+            )
+            exec_res = await session.execute(stmt)
+            execution = exec_res.scalar_one_or_none()
+            if execution is None:
+                raise ProcessingExecutionNotFoundError(
+                    f"Processing execution '{execution_id}' not found."
+                )
+
+            doc_stmt = select(Document.storage_key, Document.sha256).where(
+                Document.id == document_id
+            )
+            doc_row = (await session.execute(doc_stmt)).first()
+            storage_key = str(doc_row[0]) if doc_row is not None else ""
+            doc_sha256 = str(doc_row[1]) if doc_row is not None else execution.input_sha256
+
+        current_status = ProcessingLifecycleStatus(execution.status)
+        if current_status in (
+            ProcessingLifecycleStatus.PENDING,
+            ProcessingLifecycleStatus.RUNNING,
+        ):
+            raise ProcessingResultNotReadyError(
+                "Processing execution is still in progress; result is not available yet.",
+                execution_id=execution.id,
+            )
+        if current_status in (
+            ProcessingLifecycleStatus.FAILED,
+            ProcessingLifecycleStatus.CANCELLED,
+        ):
+            raise ProcessingResultUnavailableError(
+                f"Processing execution ended with status '{current_status.value}'; "
+                "no result payload is available.",
+                execution_id=execution.id,
+            )
+        if execution.result is None:
+            raise ProcessingResultNotFoundError(
+                "Processing result payload is missing.",
+                execution_id=execution.id,
+            )
+
+        try:
+            validated = ProcessingResult.model_validate(execution.result)
+            _validate_no_internal_leaks(
+                validated.to_dict(),
+                storage_key=storage_key,
+                sha256=doc_sha256,
+            )
+        except ResultValidationError:
+            raise
+        except Exception as exc:
+            raise ResultValidationError(
+                f"Stored processing result failed validation: {_sanitize_message(str(exc))}",
+                execution_id=execution.id,
+            ) from exc
+
+        return execution, validated
 
     async def list_document_executions(
         self,

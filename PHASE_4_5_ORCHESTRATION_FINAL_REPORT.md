@@ -4,9 +4,10 @@
 **Repository:** `https://github.com/aradkj/document-processing-platform.git`  
 **Workspace:** `c:\docker\OCR`  
 **Branch:** `main`  
-**Verified Baseline HEAD:** `9d6522d9c47ea82e1e4deb5138a7d5caa2792a8f` (uncommitted Phase 4.5 local working tree changes ready for review)  
+**Original Phase 4.5 Implementation Baseline HEAD:** `9d6522d9c47ea82e1e4deb5138a7d5caa2792a8f`
+**Pushed Phase 4.5 Commit HEAD:** `02914653c914d4dcce18a40e576ba471eb471f5a` (`feat(processing): implement processing orchestration and result storage (Phase 4.5)`)
 **Database State:** PostgreSQL 16 (`localhost:5433/docplatform`, Alembic head `0014_doc_proc_terminal_immut (head)`)  
-**Phase:** 4.5 — Processing Orchestration & Result Storage
+**Phase:** 4.5 — Processing Orchestration & Result Storage (Committed & Remediated in Phase 4.6 Carry-Forward)
 
 ---
 
@@ -24,10 +25,9 @@ All Phase 4.5 unit tests (`22 passed`), Phase 4.5 storage & live PostgreSQL inte
 ## B. Implemented Components & Architectural Decisions
 
 ### 1. Application Runtime Lifecycle (`ProcessingRuntime` & FastAPI `lifespan`)
-- **Shared Ownership** ([app/processing/runtime.py](file:///c:/docker/OCR/app/processing/runtime.py#L31-L99)): `ProcessingRuntime.from_settings(settings)` provisions one `ProcessorRegistry`, one `ParserCapacityLimiter` (`PROCESSING_MAX_ACTIVE_PARSERS`, `PROCESSING_MAX_QUEUED_PARSERS`), and one `ThreadPoolExecutor` shared across built-in `PDFProcessor` and `ImageProcessor` instances.
-- **Orchestration Concurrency Guard** ([app/processing/runtime.py](file:///c:/docker/OCR/app/processing/runtime.py#L157-L180)): `acquire_orchestration_slot()` enforces `PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS` (default `16`, validated `1..256`), raising `OrchestrationCapacityExceededError` (`ORCHESTRATION_CAPACITY_EXCEEDED`) or `OrchestrationShutdownError` (`ORCHESTRATION_SHUTDOWN`) before any `DocumentProcessing` `pending` row is created.
-- **Non-Blocking Shutdown & Temp Drainage**: `ProcessingRuntime.shutdown(wait=True, cancel_futures=True, drain_timeout=5.0)` marks shutdown, waits up to `drain_timeout` for active workflows on `_idle_event`, executes `self._limiter.shutdown(...)` via `asyncio.to_thread` so parser worker joins never stall the asyncio event loop, and calls `drain_deferred_temp_cleanups()`.
-- **FastAPI Wiring** ([app/main.py](file:///c:/docker/OCR/app/main.py)): Initializes `app.state.processing_runtime = ProcessingRuntime.from_settings(settings)` during `lifespan` startup and shuts it down in `finally:` before storage and engine teardown.
+- **Shared Ownership** ([app/processing/runtime.py](file:///c:/docker/OCR/app/processing/runtime.py)): `ProcessingRuntime.from_settings(settings)` provisions one `ProcessorRegistry`, one `ParserCapacityLimiter` (`PROCESSING_MAX_ACTIVE_PARSERS`, `PROCESSING_MAX_QUEUED_PARSERS`), and one `ThreadPoolExecutor` shared across built-in `PDFProcessor` and `ImageProcessor` instances.
+- **Orchestration Concurrency Guard** ([app/processing/runtime.py](file:///c:/docker/OCR/app/processing/runtime.py)): `acquire_orchestration_slot()` enforces `PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS` (default `16`, validated `1..256`), tracking active `asyncio.Task` handles and raising `OrchestrationCapacityExceededError` (`ORCHESTRATION_CAPACITY_EXCEEDED`) or `OrchestrationShutdownError` (`ORCHESTRATION_SHUTDOWN`) before any `DocumentProcessing` `pending` row is created.
+- **Non-Blocking Multi-Stage Shutdown & Resource-Ownership Guard (Remediated in Phase 4.6 Carry-Forward):** In commit `02914653c914d4dcce18a40e576ba471eb471f5a`, `ProcessingRuntime.shutdown(drain_timeout=5.0)` logged a warning if `drain_timeout` expired and proceeded to close the executor, allowing FastAPI `lifespan` to close storage and the DB engine while workflows could still be active. This defect was remediated in the Phase 4.6 carry-forward audit: `shutdown()` now uses a three-stage protocol (graceful `drain_timeout` wait -> explicit forced cancellation of queued waits via `ParserCapacityLimiter.abort_waiting()` and active tasks within `cancel_grace_timeout` -> off-loop executor teardown only when `_active_orchestrations == 0`, raising `OrchestrationShutdownError` with `code="RUNTIME_SHUTDOWN_INCOMPLETE"` if any task remains uninterruptible), and `lifespan()` ([app/main.py](file:///c:/docker/OCR/app/main.py)) refuses to call `storage.close()` / `close_engine()` while `active_orchestrations > 0` and propagates shutdown errors instead of swallowing them.
 
 ### 2. Orchestration Workflow (`ProcessingOrchestrator`)
 Implemented in [app/services/processing_orchestrator.py](file:///c:/docker/OCR/app/services/processing_orchestrator.py#L178-L818):
@@ -109,8 +109,8 @@ All commands below were executed directly against the final working tree (Postgr
 
 - **Zero Processing HTTP Routes Added**: Verified both in application code ([app/main.py](file:///c:/docker/OCR/app/main.py)) and live container route count inspection (`routes=6`, no `process` endpoints exposed).
 - **Zero Distributed Worker / OCR / AI Components**: No Celery, Redis, RabbitMQ, OCR engines, thumbnails, or AI inference code introduced (reserved for Phase 4.6 API, Phase 5 workers, Phase 10 AI/OCR).
-- **Clean Git Working State**: No `git add`, `git commit`, `git push`, `git reset`, or destructive git operations were executed. All changes remain staged-free in the local workspace for review.
+- **Git Repository State:** Phase 4.5 changes were committed and pushed as `02914653c914d4dcce18a40e576ba471eb471f5a` on `main`. Subsequent carry-forward shutdown remediation (raising runtime unit test coverage in [tests/unit/test_processing_runtime.py](file:///c:/docker/OCR/tests/unit/test_processing_runtime.py) from `8` tests to `13` tests covering active DB/parser shutdown draining, forced abort, `storage.close()`/`close_engine()` ordering, and executor error propagation) and Phase 4.6 API work are documented in [PHASE_4_6_PROCESSING_API_INTEGRATION_FINAL_REPORT.md](file:///c:/docker/OCR/PHASE_4_6_PROCESSING_API_INTEGRATION_FINAL_REPORT.md).
 
 ---
 
-**PHASE 4.5 COMPLETE — READY FOR REVIEW**
+**PHASE 4.5 COMMITTED (`02914653c914d4dcce18a40e576ba471eb471f5a`) — SUPERSEDED BY PHASE 4.6 CARRY-FORWARD REMEDIATION**

@@ -1,17 +1,22 @@
 """Reusable FastAPI endpoint dependencies."""
 
+import inspect
 import logging
 import uuid
-from typing import Annotated
+from typing import Annotated, Any, cast
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.security import TokenExpiredError, TokenInvalidError, decode_access_token
 from app.db.models.user import User
-from app.db.session import get_db_session
+from app.db.session import get_db_session, get_session_factory
+from app.processing.runtime import ProcessingRuntime
 from app.services.auth import get_user_by_id
+from app.services.processing_orchestrator import ProcessingOrchestrator
+from app.storage import StorageBackend, get_storage
+from app.storage.exceptions import StorageError
 
 logger = logging.getLogger(__name__)
 
@@ -114,3 +119,106 @@ async def get_current_user(
         )
 
     return user
+
+
+def get_db_session_factory() -> async_sessionmaker[AsyncSession]:
+    """FastAPI dependency returning the configured async SQLAlchemy sessionmaker."""
+    return get_session_factory()
+
+
+def get_processing_runtime(request: Request) -> ProcessingRuntime:
+    """Resolve the application-owned ProcessingRuntime initialized by FastAPI lifespan.
+
+    Fails closed with HTTP 503 Service Unavailable if the runtime has not been
+    initialized or has already begun shutting down.
+    """
+    runtime = getattr(request.app.state, "processing_runtime", None)
+    if runtime is None or not isinstance(runtime, ProcessingRuntime):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "PROCESSING_RUNTIME_UNAVAILABLE",
+                "message": "Processing runtime is currently unavailable.",
+                "correlation_id": None,
+            },
+            headers={"Retry-After": "10"},
+        )
+    if runtime.is_shutdown or runtime.is_closed:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "ORCHESTRATION_SHUTDOWN",
+                "message": "Processing runtime is shutting down; please retry later.",
+                "correlation_id": None,
+            },
+            headers={"Retry-After": "10"},
+        )
+    return runtime
+
+
+def get_processing_storage(request: Request) -> StorageBackend:
+    """Resolve storage backend safely for processing routes, failing with 503 if unavailable."""
+    storage_override = request.app.dependency_overrides.get(get_storage)
+    if storage_override is not None:
+        sig = inspect.signature(storage_override)
+        resolved = storage_override(request) if len(sig.parameters) >= 1 else storage_override()
+        if resolved is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "STORAGE_UNAVAILABLE",
+                    "message": "Document storage service is currently unavailable.",
+                    "correlation_id": None,
+                },
+                headers={"Retry-After": "10"},
+            )
+        return cast(StorageBackend, resolved)
+
+    app_state_storage = getattr(request.app.state, "storage", ...)
+    if app_state_storage is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "STORAGE_UNAVAILABLE",
+                "message": "Document storage service is currently unavailable.",
+                "correlation_id": None,
+            },
+            headers={"Retry-After": "10"},
+        )
+    try:
+        storage: Any = get_storage(request)
+    except StorageError as exc:
+        logger.error("Storage dependency unavailable for processing API: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "STORAGE_UNAVAILABLE",
+                "message": "Document storage service is currently unavailable.",
+                "correlation_id": None,
+            },
+            headers={"Retry-After": "10"},
+        ) from exc
+    if storage is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "STORAGE_UNAVAILABLE",
+                "message": "Document storage service is currently unavailable.",
+                "correlation_id": None,
+            },
+            headers={"Retry-After": "10"},
+        )
+    return cast(StorageBackend, storage)
+
+
+def get_processing_orchestrator(
+    runtime: Annotated[ProcessingRuntime, Depends(get_processing_runtime)],
+    storage: Annotated[StorageBackend, Depends(get_processing_storage)],
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_db_session_factory)],
+) -> ProcessingOrchestrator:
+    """Construct ProcessingOrchestrator wired to application-owned runtime, storage, and DB."""
+    return ProcessingOrchestrator(
+        session_factory=session_factory,
+        storage=storage,
+        runtime=runtime,
+    )

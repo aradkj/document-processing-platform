@@ -121,7 +121,19 @@ class OrchestrationCapacityExceededError(ProcessingResourceLimitExceededError):
     code = "ORCHESTRATION_CAPACITY_EXCEEDED"
 
 
+class ParserCapacityExceededError(ProcessingResourceLimitExceededError):
+    """Raised when parser queue capacity is temporarily exhausted."""
+
+    code = "PROCESSING_RESOURCE_LIMIT_EXCEEDED"
+
+
 class OrchestrationShutdownError(ProcessorExecutionError):
     """Raised when work is submitted after processing runtime shutdown has begun."""
+
+    code = "ORCHESTRATION_SHUTDOWN"
+
+
+class ParserLimiterShutdownError(ProcessorExecutionError):
+    """Raised when parser capacity limiter is shut down before or during slot wait."""
 
     code = "ORCHESTRATION_SHUTDOWN"

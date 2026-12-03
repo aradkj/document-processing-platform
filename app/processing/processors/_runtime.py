@@ -15,8 +15,9 @@ from typing import Any, cast
 from app.processing.context import ProcessingContext
 from app.processing.exceptions import (
     CorruptedDocumentError,
+    ParserCapacityExceededError,
+    ParserLimiterShutdownError,
     ProcessingResourceLimitExceededError,
-    ProcessorExecutionError,
     _sanitize_message,
 )
 
@@ -313,10 +314,10 @@ class ParserCapacityLimiter:
         """Acquire a parser execution slot, rejecting if shut down or queue limit is exceeded."""
         sem, lock, shutdown_event = self._get_loop_primitives()
         async with lock:
-            if self._is_shutdown:
-                raise ProcessorExecutionError("Parser capacity limiter has been shut down.")
+            if self._is_shutdown or shutdown_event.is_set():
+                raise ParserLimiterShutdownError("Parser capacity limiter has been shut down.")
             if self._queued_count >= self.max_queued:
-                raise ProcessingResourceLimitExceededError(
+                raise ParserCapacityExceededError(
                     f"Parser queue capacity exceeded ({self.max_queued} queued jobs)."
                 )
             self._queued_count += 1
@@ -349,7 +350,7 @@ class ParserCapacityLimiter:
             if self._is_shutdown or (sd_task in done and acq_task not in done):
                 if acq_task.done() and not acq_task.cancelled() and acq_task.exception() is None:
                     sem.release()
-                raise ProcessorExecutionError("Parser capacity limiter has been shut down.")
+                raise ParserLimiterShutdownError("Parser capacity limiter has been shut down.")
 
             acq_task.result()
         finally:
@@ -375,8 +376,8 @@ class ParserCapacityLimiter:
         target_sem = semaphore if semaphore is not None else self._get_semaphore()
         target_sem.release()
 
-    def shutdown(self, wait: bool = False, *, cancel_futures: bool = True) -> None:
-        """Shutdown the underlying thread pool executor and abort waiting queue callers."""
+    def abort_waiting(self) -> None:
+        """Reject new/waiting parser queue callers without tearing down running workers yet."""
         self._is_shutdown = True
         if self._shutdown_event is not None and self._loop is not None:
             try:
@@ -390,6 +391,10 @@ class ParserCapacityLimiter:
                     self._loop.call_soon_threadsafe(self._shutdown_event.set)
                 except RuntimeError:
                     pass
+
+    def shutdown(self, wait: bool = False, *, cancel_futures: bool = True) -> None:
+        """Shutdown the underlying thread pool executor and abort waiting queue callers."""
+        self.abort_waiting()
         self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
 
 
