@@ -219,6 +219,18 @@ class Settings(BaseSettings):
         le=1048576,  # 1 MiB
         description="Maximum size in bytes for extracted metadata payload",
     )
+    PROCESSING_MAX_ACTIVE_PARSERS: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        description="Maximum concurrent active PDF parser worker threads per process",
+    )
+    PROCESSING_MAX_QUEUED_PARSERS: int = Field(
+        default=16,
+        ge=0,
+        le=256,
+        description="Maximum queued PDF parser jobs before rejecting with capacity exceeded",
+    )
 
     def __init__(self, _env_file: str | None = ".env", **values: Any) -> None:
         """Initialize settings with optional env_file override."""

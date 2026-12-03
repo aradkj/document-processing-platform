@@ -4,24 +4,23 @@ A modern, high-performance, and secure asynchronous backend for the Document Pro
 
 ## Current Phase
 
-**Phase 4.1 — Processing Architecture & Foundation (Completed)**
+**Phase 4.4 — Secure Image Processing Engine (Completed)**
 
-The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1), Document Models (Phase 3.2), Secure Document Upload (Phase 3.3), Listing & Metadata Management (Phase 3.4), Secure Download & Coordinated Deletion (Phase 3.5), and Processing Architecture & Foundation (Phase 4.1):
-- **Processing Engine Architecture:** Decoupled `app/processing/` package independent of FastAPI requests, HTTP transports, and database sessions.
-- **Processor Contract (`BaseProcessor`):** Common abstract interface exposing processor identity, semantic versioning, supported MIME formats, and declared capabilities (`ProcessingCapability`).
-- **Immutable Processing Context (`ProcessingContext`):** Strongly typed execution context carrying document UUID, normalized filename, media type, size, SHA-256 digest, resource boundaries, and non-seekable streaming reader (`StoredObjectReader`) without duplicating file bytes in memory.
-- **Versioned Processing Result (`ProcessingResult`):** Deterministic JSON-serializable schema with strict validation, optional per-page results (`PageResult`), sanitized warnings/errors, and metrics.
-- **Deterministic Processor Registry (`ProcessorRegistry`):** Centralized registry mapping normalized media types to registered processor instances, rejecting ambiguous collisions without silent fallback.
-- **Processing-Time Format Verification (`FormatDetector`):** Stream inspection validating true magic-byte content signatures at processing time rather than trusting client headers or extensions.
-- **Processing Resource Limits & Configuration:** Configurable boundaries (`PROCESSING_MAX_INPUT_SIZE_BYTES`, `PROCESSING_TIMEOUT_SECONDS`, `PROCESSING_MAX_TEXT_SIZE_BYTES`, `PROCESSING_MAX_PAGES`, `PROCESSING_MAX_IMAGE_PIXELS`, `PROCESSING_MAX_METADATA_SIZE_BYTES`) with strict Pydantic validation.
-- **Safe Exception Hierarchy (`ProcessingError`):** Machine-readable error codes with automated scrubbing of internal filesystem paths and server details.
-- **Phase 5 Worker Compatibility:** Complete interface parity allowing identical execution from future background workers (Celery, RQ) without HTTP dependencies.
+The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1), Document Models (Phase 3.2), Secure Document Upload (Phase 3.3), Listing & Metadata Management (Phase 3.4), Secure Download & Coordinated Deletion (Phase 3.5), Processing Foundation (Phase 4.1), Processing Lifecycle & Persistence (Phase 4.2), Secure Document Detection & PDF Processing Engine (Phase 4.3), and Secure Image Processing Engine (Phase 4.4):
+- **Image Processing Engine (`ImageProcessor`):** Thread-delegated image processor powered by `Pillow` (`MIT-CMU`, bundling native C codecs for JPEG/PNG/TIFF/WebP) implementing `BaseProcessor` without OCR or AI inference. Performs magic-byte + decoded-format cross-checking, pre-decode pixel/dimension decompression-bomb limits, bounded multi-frame TIFF/animated WebP analysis, non-destructive EXIF orientation calculation, privacy-safe EXIF allowlisting (stripping GPS/MakerNote/binary blobs), and shared `ParserCapacityLimiter` / `_AsyncSpoolingTempFile` concurrency and cleanup guarantees.
+- **PDF Processing Engine (`PDFProcessor`):** Thread-delegated pure-Python PDF processor powered by `pypdf` (BSD 3-Clause, zero native C shared library dependencies) implementing `BaseProcessor` without event-loop blocking.
+- **Seekable Temp-File Streaming Adapter:** Adapts forward-only `StoredObjectReader` streams into seekable bounded temporary files with strict byte count and SHA-256 verification, preventing descriptor leaks and orphan temp files.
+- **Metadata & Geometry Extraction:** Extracts normalized document metadata (PDF version, title, author, subject, creator, producer, ISO 8601 creation/modification dates) and per-page geometry (`width`, `height`, `rotation`, `mediabox`, `cropbox`).
+- **Text Extraction & Boundary Enforcement:** Extracts embedded plain text per page into `PageResult` and aggregated text into `ProcessingResult.extracted_text` (this is non-OCR text extraction; OCR belongs to Phase 4.4 / Phase 10). Enforces resource limits (`max_input_size_bytes`, `max_pages`, `max_text_size_bytes`, `max_metadata_size_bytes`, `timeout_seconds`), noting that visitor-based text limits bound application-retained text rather than all internal `pypdf` stream decompression and tokenization memory.
+- **Security Hardening:** Strictly rejects encrypted/password-protected PDFs (`EncryptedDocumentError`), truncated/corrupted structures (`CorruptedDocumentError`), and header spoofing. Passively scans and ignores active content (`/JavaScript`, `/Launch`, `/EmbeddedFiles`). Scrubbed client error messages prevent internal path disclosure.
+- **Lifecycle & Persistence Model (Phase 4.2):** PostgreSQL-backed `DocumentProcessing` model with trigger-enforced terminal immutability (`trg_document_processings_transitions`), strict check constraints, race-free document soft deletion coordination, and history tracking.
+- **Processing Engine Architecture (Phase 4.1):** Decoupled `app/processing/` package independent of FastAPI requests, HTTP transports, and database sessions.
 - **Secure Document Download & Streaming (Phase 3.5):** Bounded-memory streaming with RFC 9110 weak ETag conditional caching (`If-None-Match`), UTF-8 encoded `Content-Disposition`, and storage descriptor leak prevention.
 - **Reliable Coordinated Deletion (Phase 3.5):** Two-phase deletion with `deletion_pending_at` timestamp hiding pending documents from queries, serialized via row-level locks (`SELECT ... FOR UPDATE`), ensuring consistent physical storage unlinking and database cleanup.
 - **Authenticated Document Listing (Phase 3.4):** SQL-level owner isolation, deterministic pagination, multi-column sorting, and sanitized substring search (`ILIKE`).
 - **Secure Document Upload (Phase 3.3):** Bounded streaming upload with magic-byte validation, atomic compensation, and SHA-256 integrity verification.
 
-*Note: Concrete PDF parsing, image decoding, OCR pipelines, and distributed worker execution belong to subsequent phases (Phase 4.2–4.5, Phase 5).*
+*Note: Processing orchestration API endpoints (Phase 4.5), distributed worker execution (Phase 5), and OCR/AI pipelines (Phase 10) belong to subsequent roadmap phases.*
 
 ---
 
@@ -51,14 +50,16 @@ The platform provides a comprehensive architecture across Authentication (Phase 
 ```mermaid
 graph TD
     Client[Client / Frontend Application] -->|HTTP / HTTPS| FastAPI[FastAPI Application]
-    FastAPI -->|Routing| APIRouter[API v1 Router /api/v1/auth]
+    FastAPI -->|Routing| APIRouter["API v1 Router (/api/v1/auth, /api/v1/documents)"]
     APIRouter -->|Validation & Serialization| Schemas[Pydantic v2 Schemas]
-    APIRouter -->|Domain Logic| Services[Service Layer: Auth, Email, Password Reset]
+    APIRouter -->|Domain Logic| Services[Service Layer: Auth, Documents, Lifecycle, Email]
     Services -->|Crypto & JWT| Security[Security Core: Argon2id, PyJWT, Token Generators]
     Services -->|Async ORM| SQLAlchemy[SQLAlchemy 2.x Async Engine]
     SQLAlchemy -->|Connection Pool| asyncpg[asyncpg Driver]
     asyncpg -->|SQL Queries & Locks| PostgreSQL[(PostgreSQL 16 Database)]
+    Services -->|Streaming I/O| Storage[Storage Layer: StorageBackend / LocalStorage]
     Services -->|Async Outbound Mail| EmailService[EmailService: SMTP / Mailpit]
+    Processing[Decoupled Processing Engine: app/processing] -->|Reads Stream| Storage
 ```
 
 ### Module Organization
@@ -69,7 +70,7 @@ graph TD
 │   └── workflows/
 │       └── ci.yml             # GitHub Actions CI workflow (lint, typecheck, migrations, tests)
 ├── alembic/                   # Database migrations configuration & versions
-│   ├── versions/              # Reversible migration scripts (0001 through 0011)
+│   ├── versions/              # Reversible migration scripts (0001 through 0014)
 │   ├── env.py                 # Alembic async environment
 │   └── script.py.mako         # Migration script template
 ├── app/
@@ -98,7 +99,23 @@ graph TD
 │   │       ├── refresh_token.py # RefreshToken with family_id, jti, revocation
 │   │       ├── email_verification_token.py # EmailVerificationToken with SHA-256 hash
 │   │       ├── password_reset_token.py     # PasswordResetToken with SHA-256 hash
-│   │       └── document.py    # Document entity with storage_key, checksum, size, metadata, deletion_pending_at
+│   │       ├── document.py    # Document entity with storage_key, checksum, size, metadata, deletion_pending_at
+│   │       └── document_processing.py # DocumentProcessing lifecycle persistence model (Phase 4.2)
+│   ├── processing/            # Decoupled document processing engine (Phase 4.1, 4.3 & 4.4)
+│   │   ├── __init__.py        # Public processing exports
+│   │   ├── base.py            # BaseProcessor abstract contract
+│   │   ├── context.py         # Immutable ProcessingContext
+│   │   ├── detector.py        # Processing-time FormatDetector
+│   │   ├── exceptions.py      # Path-sanitized ProcessingError hierarchy
+│   │   ├── registry.py        # Deterministic ProcessorRegistry
+│   │   ├── result.py          # JSON-validated ProcessingResult & PageResult schemas
+│   │   ├── stream.py          # PrefixedStreamReader forward-only replay adapter
+│   │   ├── types.py           # ProcessingStatus, ProcessingCapability, ProcessingLimits
+│   │   └── processors/        # Concrete format processors
+│   │       ├── __init__.py    # Built-in processor registration helpers
+│   │       ├── _runtime.py    # Shared streaming temp-file spooling & ParserCapacityLimiter
+│   │       ├── image.py       # Bounded Pillow-based ImageProcessor (Phase 4.4, non-OCR)
+│   │       └── pdf.py         # Thread-delegated pure-Python PDFProcessor (Phase 4.3)
 │   ├── schemas/
 │   │   ├── __init__.py
 │   │   ├── auth.py            # Pydantic request/response schemas with extra='forbid'
@@ -110,7 +127,8 @@ graph TD
 │   │   ├── document_validation.py # Filename sanitization, magic-byte detection, extension matching
 │   │   ├── email.py           # Email service with mock transport and async SMTP dispatch
 │   │   ├── email_verification.py # Token issuance, concurrent resend locks, verification
-│   │   └── password_reset.py  # Anti-enumeration request, atomic confirm, session revocation
+│   │   ├── password_reset.py  # Anti-enumeration request, atomic confirm, session revocation
+│   │   └── processing_lifecycle.py # ProcessingLifecycleService & DB transition state machine
 │   └── storage/               # Decoupled file storage foundation
 │       ├── __init__.py        # Factory, caching & FastAPI dependency (get_storage)
 │       ├── base.py            # Abstract StorageBackend & StoredObjectReader interfaces
@@ -119,8 +137,9 @@ graph TD
 │       └── types.py           # StorageMetadata, StoredObject, BinaryStream protocols
 ├── docs/                      # Architectural documentation & audit reports
 │   ├── phase-2-final-review.md
-│   ├── storage-architecture.md # Storage architecture, security & streaming contracts (Phase 3.1)
-│   └── document-architecture.md # Document model, database integrity, upload & listing architecture (Phase 3.2 - 3.4)
+│   ├── storage-architecture.md    # Storage architecture, security & streaming contracts (Phase 3.1)
+│   ├── document-architecture.md   # Document model, database integrity, upload & listing architecture (Phase 3.2 - 3.5)
+│   └── processing-architecture.md # Processing architecture, lifecycle & PDF engine (Phase 4.1 - 4.3)
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py            # Pytest fixtures, test database engine & HTTPX async clients
@@ -254,7 +273,7 @@ alembic upgrade head
 
 # Verify current revision
 alembic current
-# Expected output: 0010_create_documents_table (head)
+# Expected output: 0014_doc_proc_terminal_immut (head)
 ```
 
 ### 5. Start the Application
@@ -286,7 +305,7 @@ ruff format --check .
 # 3. Run Mypy strict type checking
 mypy app tests
 
-# 4. Run full test suite (533 tests: 525 passed, 8 skipped on Windows)
+# 4. Run full test suite
 pytest -v
 
 # 5. Run unit tests only
@@ -333,6 +352,14 @@ pytest tests/integration -v
 | `STORAGE_LOCAL_ROOT` | string | `./storage_data` | Root filesystem directory for local file persistence |
 | `STORAGE_CHUNK_SIZE` | integer | `1048576` | Streaming I/O chunk size in bytes (64KB - 16MB) |
 | `MAX_UPLOAD_SIZE_BYTES` | integer | `20971520` | Maximum allowed document upload size in bytes (1B - 500MB) |
+| `PROCESSING_MAX_INPUT_SIZE_BYTES` | integer | `20971520` | Maximum document size in bytes eligible for processing (1B - 500MB) |
+| `PROCESSING_TIMEOUT_SECONDS` | float | `60.0` | Maximum processing execution duration in seconds (1.0 - 3600.0) |
+| `PROCESSING_MAX_TEXT_SIZE_BYTES` | integer | `10485760` | Maximum extracted plain text size in bytes (1KB - 100MB) |
+| `PROCESSING_MAX_PAGES` | integer | `1000` | Maximum allowed page count per document (1 - 50000) |
+| `PROCESSING_MAX_IMAGE_PIXELS` | integer | `50000000` | Maximum allowed image pixel count (width × height; 1000 - 500MP) |
+| `PROCESSING_MAX_METADATA_SIZE_BYTES` | integer | `65536` | Maximum size in bytes for extracted metadata payload (1KB - 1MB) |
+| `PROCESSING_MAX_ACTIVE_PARSERS` | integer | `4` | Maximum concurrent active PDF parser worker threads per process (1 - 64) |
+| `PROCESSING_MAX_QUEUED_PARSERS` | integer | `16` | Maximum queued PDF parser jobs before rejecting with capacity exceeded (0 - 256) |
 
 ---
 
@@ -390,16 +417,17 @@ The platform incorporates a decoupled, production-grade file storage architectur
 
 ### Deferred Risks & Limitations
 - **Rate Limiting:** Distributed rate limiting (e.g. Redis-backed token bucket) is deferred. The application currently relies on upstream reverse proxies (NGINX, Cloudflare, AWS WAF) for volumetric DDoS and brute-force throttling on `/login`, `/register`, and `/password-reset/request`.
-- **Background Worker Queue:** Transaction commits occur before SMTP dispatch, with async non-blocking I/O via `asyncio.to_thread`. A dedicated distributed message queue (e.g. Celery / ARQ / RabbitMQ) is planned for Phase 4 (OCR processing pipelines).
+- **Background Worker Queue:** Transaction commits occur before SMTP dispatch, with async non-blocking I/O via `asyncio.to_thread`. A dedicated distributed message queue (e.g. Celery / ARQ / RabbitMQ) is deferred to Phase 5 (Background Workers & Distributed Tasks), and AI/OCR pipelines to Phase 10.
 
 ---
 
-## Phase 3 Roadmap & Scope Boundaries
+## Processing Pipeline Roadmap & Scope Boundaries
 
-Phase 3 establishes the document storage and management subsystem across distinct sub-phases:
-- **Phase 3.1 — Storage Architecture & Local Filesystem Foundation (Completed)**: Decoupled `StorageBackend` abstraction, `LocalStorage` backend with two-level prefix partitioning, atomic hard-link publication (`os.link`), bounded-memory streaming, and path traversal security.
-- **Phase 3.2 — Document Data Model & Database Integrity (Completed)**: SQLAlchemy `Document` model, PostgreSQL integrity constraints, composite index `(user_id, created_at)`, user deletion protection (`ON DELETE RESTRICT`, `passive_deletes="all"`), and Alembic migration `0010_create_documents_table`.
-- **Phase 3.3 — Secure Document Upload (Completed)**: Streaming upload endpoints (`POST /api/v1/documents`), magic-byte MIME validation (PDF, JPEG, PNG, TIFF, WebP), file size quota enforcement (`MAX_UPLOAD_SIZE_BYTES`), transactional PostgreSQL persistence, and automatic storage cleanup compensation upon database commit failure.
-- **Phase 3.4 — Document Listing, Search, Filtering & Metadata Management (Completed)**: Authenticated metadata listing (`GET /api/v1/documents`), single document metadata lookup (`GET /api/v1/documents/{id}`), SQL-level pagination, deterministic sorting with UUID tie-breaking, metadata filtering, case-insensitive filename substring search (`q`) with wildcard escaping, and strict ownership isolation.
-- **Phase 3.5 — Secure Document Download, Streaming & Reliable Coordinated Deletion (Completed)**: Authenticated streaming download (`GET /api/v1/documents/{id}/download`) with RFC 6266 / RFC 5987 Content-Disposition encoding, ETag conditional 304 caching, bounded memory chunks, and durable two-phase coordinated deletion (`DELETE /api/v1/documents/{id}`) with crash recovery, row locking, and retry idempotency.
-- **Phase 4 — Document Processing Pipeline & OCR Subsystem (Next)**: Asynchronous task dispatch, optical character recognition (Tesseract / EasyOCR), PDF text parsing, structured layout analysis, and Celery / Redis background worker orchestration.
+Phase 4 establishes the decoupled, secure document processing and extraction pipeline across distinct sub-phases:
+- **Phase 4.1 — Processing Architecture & Foundation (Completed)**: Decoupled `BaseProcessor`, `ProcessingContext`, `ProcessingResult`, centralized `ProcessorRegistry`, format detection via `FormatDetector`, single-storage-open forward stream replay (`PrefixedStreamReader`), JSON recursion safety with RFC 8259 float compliance, and sanitized exception hierarchy.
+- **Phase 4.2 — Processing Data Model & Lifecycle Management (Completed)**: SQLAlchemy `DocumentProcessing` model, terminal-state immutability triggers (PostgreSQL trigger `trg_fn_document_processings_transitions`), Alembic migration `0014_doc_proc_terminal_immut`, multi-attempt lifecycle service (`ProcessingLifecycleService`), and deletion-race prevention.
+- **Phase 4.3 — Secure Document Detection & PDF Processing Engine (Completed)**: Production-grade pure-Python `PDFProcessor` with non-blocking streaming disk spooling (`_AsyncSpoolingTempFile`), lifecycle-enclosing timeout semantics, bounded parser concurrency (`ParserCapacityLimiter`), zombie-work suppression via cancellation tokens, eager page-tree flattening defense (`_safe_check_page_count`), progressive multibyte UTF-8 text extraction (`visitor_text`), and advisory active-content scanning (JavaScript, Launch, embedded files).
+- **Phase 4.4 — Secure Image Processing Engine (Completed)**: Resource-bounded `ImageProcessor` (`JPEG`, `PNG`, `TIFF`, `WebP`) with Pillow magic-byte and decoded format verification, pre-decode pixel/dimension decompression-bomb limits, multi-frame/multi-page bounding, EXIF orientation display calculation (`orientation_applied=False`), privacy-safe metadata allowlist (GPS/MakerNote stripped), and shared runtime spooling/concurrency control (no OCR/AI).
+- **Phase 4.5 — Processing Orchestration & Result Persistence (Next)**: Processing service integration, FastAPI processing endpoints, processor lifecycle teardown, and persistence wiring.
+- **Phase 5 — Background Worker Architecture & Distributed Tasks (Upcoming)**: Asynchronous task queues (Celery/Redis/ARQ), worker retry strategies, and distributed task supervision.
+- **Phase 10 — AI & OCR Pipelines (Planned)**: Optical character recognition (OCR), document intelligence, and semantic enrichment.

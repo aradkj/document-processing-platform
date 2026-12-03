@@ -19,6 +19,11 @@ from app.processing.exceptions import (
     ProcessorTimeoutError,
     UnsupportedDocumentFormatError,
 )
+from app.processing.processors import (
+    ImageProcessor,
+    PDFProcessor,
+    register_builtin_processors,
+)
 from app.processing.registry import (
     ProcessorRegistry,
     get_default_registry,
@@ -46,7 +51,9 @@ __all__ = [
     "DocumentFormat",
     "EncryptedDocumentError",
     "FormatDetector",
+    "ImageProcessor",
     "InvalidProcessingInputError",
+    "PDFProcessor",
     "PageResult",
     "PrefixedStreamReader",
     "ProcessingCapability",
@@ -64,5 +71,6 @@ __all__ = [
     "ProcessorTimeoutError",
     "UnsupportedDocumentFormatError",
     "get_default_registry",
+    "register_builtin_processors",
     "reset_default_registry",
 ]

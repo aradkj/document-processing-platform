@@ -336,11 +336,138 @@ stateDiagram-v2
 
 ---
 
-## 8. Deferred Work
+## 8. Secure Document Detection & PDF Processing Engine (Phase 4.3)
+
+### A. Architectural Motivation & Library Selection
+
+PDF documents require random access (`seek()` / `tell()`) for xref tables, trailer navigation, and page object resolution. However, the storage abstraction (`StoredObjectReader`) provides forward-only chunk streaming (`chunks()` / `sync_chunks()`).
+
+Phase 4.3 bridges this architectural boundary by providing an isolated, thread-delegated `PDFProcessor` built with `pypdf` (v5.x):
+- **Permissive BSD 3-Clause License**: Fully compatible with proprietary and commercial deployments without viral copyleft constraints (unlike PyMuPDF/Ghostscript under AGPL).
+- **Pure-Python Architecture**: Zero C/C++ shared library dependencies or binaries, eliminating native memory corruption vectors (e.g., Poppler/MuPDF buffer overflows). However, pure-Python parsers remain susceptible to CPU exhaustion, deep recursion, and memory pressure from pathological object trees.
+- **Thread Delegation**: CPU-bound parsing and stream decoding are offloaded to worker threads via `asyncio.to_thread`, keeping the async event loop responsive.
+
+### B. Streaming to Seekable Temp-File Adapter & Non-Blocking Ingestion
+
+Processors must never assume direct filesystem access or unmetered in-memory buffering. The `PDFProcessor` implements a bounded streaming adapter:
+1. **Bounded Disk Ingestion**: Streams chunks from `context.reader.chunks()` into a securely created `tempfile.NamedTemporaryFile` with prefix `pdf_proc_` managed by `_AsyncSpoolingTempFile`.
+2. **Non-Blocking Chunk Writes**: Each chunk write and final flush/close is offloaded to a worker thread via `asyncio.to_thread(_sync_write, temp_file, chunk)`, preventing synchronous disk I/O from blocking the asyncio event loop.
+3. **Cancellation-Shielded Ingestion**: All chunk writes and flush/close tasks are shielded against coroutine cancellation. If the coroutine is cancelled during write or flush, `_wait_task_uninterruptible` waits for the worker thread to finish writing and close the OS file descriptor before unlinking, preventing Windows file locking (`WinError 32`) and temporary-file leaks.
+4. **Streaming Guardrails**: Concurrently tracks byte count against `context.limits.max_input_size_bytes`. If exceeded, streaming aborts immediately, raising `ProcessingResourceLimitExceededError`.
+5. **Cryptographic & Length Verification**: Concurrently computes the SHA-256 hash. Once the stream ends, it strictly validates that:
+   - `total_bytes > 0` (empty streams immediately raise `CorruptedDocumentError`).
+   - `total_bytes == context.size_bytes` (mismatches raise `CorruptedDocumentError`).
+   - `hasher.hexdigest() == context.sha256` (checksum mismatches raise `CorruptedDocumentError`).
+6. **Storage Reader Lifecycle**: The storage reader is closed immediately upon completion of stream ingestion, ensuring it is never held open during worker thread parsing.
+
+### C. ThreadPool Cancellation, Queue Lifecycle & Resource Ownership
+
+- **Full Lifecycle Timeout Coverage**: The configured `timeout_seconds` boundary encloses the complete processing lifecycle: input streaming, chunk spooling, cryptographic validation, concurrency slot acquisition, and parser execution. Any stalled reader, slow write, or long parse triggers `ProcessorTimeoutError`.
+- **Asyncio vs. CPython Thread Boundaries**: In CPython, worker threads executing CPU-bound or synchronous I/O operations cannot be forcibly killed externally by asyncio. The timeout bounds the caller's waiting coroutine, raising `ProcessorTimeoutError` or `asyncio.CancelledError` to the caller, while background thread execution, capacity ownership, and temporary-file cleanup proceed safely and deterministically to completion.
+- **Future Shielding & Fallback Done-Callback**:
+  - Submitting parser jobs directly via `loop.run_in_executor` wraps the executor Future with `asyncio.wrap_future`. If the awaiting coroutine is cancelled, standard asyncio cancels the underlying `concurrent.futures.Future`. In `ThreadPoolExecutor`, a cancelled queued job is silently dropped by worker threads, causing `_worker_wrapper` never to run, stranding the temporary file on disk and permanently leaking the capacity slot.
+  - To prevent this leak, the processor submits to `ThreadPoolExecutor` directly and awaits `asyncio.shield(raw_async_future)`. Shielding protects the underlying `concurrent.futures.Future` from caller cancellation, ensuring the worker thread pulls the work item and executes `_worker_wrapper`.
+  - In addition, a fallback completion callback (`cf_future.add_done_callback(_on_cf_done)`) is registered: if the future is cancelled before worker execution (e.g. during executor shutdown), the callback unlinks `temp_path` and releases the slot safely.
+- **Queued vs. Running Job Cancellation**:
+  - **Queued Job Cancellation**: If the caller cancels or times out while waiting for a worker thread, `cancel_token = threading.Event()` is activated. When the worker thread pulls the job from the executor queue, it checks `cancel_token.is_set()` at entry. Finding it set, the worker thread skips PDF parsing, safely unlinks the temporary file, and executes its `finally:` block to release the capacity slot via `release_slot_from_thread(loop, active_sem)`.
+  - **Running Job Cancellation**: If the caller cancels while the worker thread is actively executing `_parse_pdf_sync`, the worker thread continues safely until physical completion. The temporary file remains intact on disk while the worker reads it, and the capacity slot remains occupied until the physical thread finishes. Upon thread exit, `_parse_and_cleanup` unlinks the temporary file and `_worker_wrapper` releases the capacity slot.
+- **Temporary File Ownership**:
+  - *During ingestion*: Owned by `_AsyncSpoolingTempFile`. If ingestion fails or is cancelled, the spooler awaits any active disk-writing worker task, closes the OS file descriptor, and deletes the temporary file.
+  - *During parsing*: Ownership is transferred to the worker thread. The file is unlinked in the worker's `finally:` block, guaranteeing that caller cancellation or timeout never deletes a file while a thread is reading it.
+- **Queue-Counting Semantics & Concurrency Limits**:
+  - `max_active_parsers` (default: `PROCESSING_MAX_ACTIVE_PARSERS` or `min(8, max(2, os.cpu_count()))`) bounds concurrent worker thread parsing.
+  - `max_queued_parsers` (default: `PROCESSING_MAX_QUEUED_PARSERS` or `max_active * 4`) bounds requests waiting to acquire an active execution permit.
+  - In `acquire_slot()`, incoming requests increment `_queued_count`. If `_queued_count >= max_queued`, excess requests are rejected immediately with `ProcessingResourceLimitExceededError` without consuming permits. Once an active slot permit is acquired, `_queued_count` decrements and the request transitions from queued to active.
+- **Event-Loop Safety & Lazy Primitive Binding**:
+  - `ParserCapacityLimiter` lazily initializes its `asyncio.Semaphore` and `asyncio.Lock` against `asyncio.get_running_loop()`. This prevents `RuntimeError` when limiter or processor instances are shared across separate test event loops.
+  - Worker completion callbacks invoke `loop.call_soon_threadsafe(target_sem.release)` with loop liveness checks (`if not loop.is_closed():`), ensuring thread-safe slot release back to the event loop.
+- **Executor Lifecycle & Ownership**:
+  - `ParserCapacityLimiter` owns its `ThreadPoolExecutor(max_workers=max_active)` instance (created once per limiter, not per request).
+  - `PDFProcessor` delegates parser capacity management and thread-pool ownership to its `ParserCapacityLimiter`. Calling `PDFProcessor.close(*, wait=False, cancel_futures=True)` forwards to `limiter.shutdown(wait=wait, cancel_futures=cancel_futures)`, which sets `_is_shutdown = True`, wakes any callers waiting in `acquire_slot()` (raising `ProcessorExecutionError` and cleaning up their staged temp files without leaking semaphore permits), rejects new submissions immediately, and calls `ThreadPoolExecutor.shutdown(wait=wait, cancel_futures=cancel_futures)`.
+  - When `cancel_futures=True` cancels a pending `concurrent.futures.Future` in the executor's internal queue before a worker thread starts it, `_on_cf_done` immediately unlinks `temp_path` and releases the semaphore slot via `release_slot_from_thread(loop, active_sem)`. Any worker thread already running preserves its temp file until physical completion.
+  - `register_builtin_processors()` (`app/processing/processors/__init__.py`) instantiates `PDFProcessor()` (and thus its `ThreadPoolExecutor`) into the target or process-default `ProcessorRegistry`. Because Phase 4.1–4.3 intentionally keep the processing subsystem decoupled from FastAPI and background worker infrastructure, FastAPI's `lifespan` does not yet call `close()` on registered processors. **Phase 4.5 (Orchestration & API)** and **Phase 5 (Workers)** are responsible for integrating registry initialization and calling `processor.close()` during application/worker shutdown.
+
+### D. Safe Page-Tree Limit Enforcement & Structural Validation
+
+- **Safe Page-Count Verification (`_safe_check_page_count`)**: Eager evaluation of `len(reader.pages)` or `reader._flatten()` is strictly avoided prior to page count verification:
+  1. Inspects `/Root -> /Pages -> /Count` as a fast rejection hint.
+  2. Because `/Count` in untrusted PDFs can be missing, negative, or maliciously forged, an iterative bounded tree traversal validates actual leaf `/Page` nodes up to `max_pages + 1`.
+  3. Detects cyclic references (`visited_nodes`) and deep nesting (`depth > 50`), raising `CorruptedDocumentError` rather than allowing infinite loops or `RecursionError`.
+  4. Documents declaring or containing pages beyond `limits.max_pages` are rejected early with `ProcessingResourceLimitExceededError` before full page collections or geometry objects are materialized.
+- **Structural Validation & Geometry Extraction**:
+  - **PDF Version**: Derived from `reader.pdf_header` (e.g. `1.4`, `1.7`).
+  - **Standard Metadata**: Normalized extraction of `title`, `author`, `subject`, `creator`, `producer`. Individual metadata string fields are capped at 1,024 characters to prevent payload bloat.
+  - **Date Parsing**: `creation_date` and `modification_date` are parsed into ISO 8601 UTC strings.
+  - **Page Geometry & Rotation**: Each page in `ProcessingResult.pages` (`PageResult`) captures `width`, `height`, `rotation` (0, 90, 180, 270), `mediabox`, and `cropbox` coordinates.
+  - **Scanned/Image-Only Handling**: Scanned documents with no text layer succeed cleanly (`status = SUCCESS`), extracting geometry while recording `text_pages_count = 0` and appending an advisory warning.
+
+### E. Text Extraction Memory Policy & Progressive UTF-8 Limits
+
+- **Progressive Visitor Text Accounting**: Text extraction uses `pypdf`'s `visitor_text` callback to monitor UTF-8 byte accumulation during stream parsing:
+  - If cumulative bytes exceed `max_text_size_bytes` in strict mode (`truncate_on_text_limit=False`), `ProcessingResourceLimitExceededError` is raised immediately, halting extraction on that page and omitting subsequent pages.
+  - In truncate mode (`truncate_on_text_limit=True`), `_truncate_utf8_bytes()` cleanly slices text at a valid multi-byte UTF-8 boundary without emitting corrupted replacement sequences (`\ufffd`). The page extraction aborts via an internal signal, remaining pages are skipped (`page_text = ""`), and `status = PARTIAL_SUCCESS` is recorded with an explicit warning.
+  - Aggregate newline separators (`\n\n`) are bounded to prevent exceeding `max_text_size_bytes`.
+- **Parser-Internal Memory Limitations**:
+  - `visitor_text` bounds the text retained by the application and stops subsequent page extraction.
+  - **Limitation Note**: `pypdf` must decompress FlateDecode content streams and instantiate internal operator tokens before invoking `visitor_text`. Pathological decompression bombs expanding gigabytes of whitespace or repetitive tokens from small compressed streams can cause high internal memory consumption. Complete memory isolation requires OS-level process boundaries (e.g., container memory limits or separate worker processes in Phase 5).
+
+### F. Security Boundaries & Active Content Scanner Audit
+
+- **Encrypted PDF Rejection**: Encrypted or password-protected PDFs are rejected immediately upon inspection, raising `EncryptedDocumentError`.
+- **Bounded Passive Scanner (`_detect_active_content`)**:
+  - Traverses the document object graph (max depth 10, max objects 5000) with cycle detection distinguishing indirect references (`("indirect", idnum, generation)`).
+  - Inspects object identity before resolving and verifies uniqueness BEFORE incrementing the inspection counter, preventing premature exhaustion on repeated references (e.g., shared fonts or resource dictionaries).
+  - Scans catalog, pages, annotations, additional actions, and form fields:
+    - Detects `/JavaScript` and `/JS` actions.
+    - Detects `/Launch` actions.
+    - Detects embedded files and file attachment annotations (`/EmbeddedFiles`, `/Filespec`, `/Subtype /FileAttachment`).
+    - Flags `has_javascript`, `has_launch_actions`, and `has_embedded_files` in metadata, appending an advisory warning.
+  - **No Active Execution**: Actions are never executed, network links are not opened, and attachment bytes are never decompressed into memory.
+  - **Advisory Limitation**: This scanner is an advisory heuristic. It is not an antivirus engine and does not guarantee malware sanitization.
+- **Path Sanitization**: All error messages and warnings pass through `_sanitize_message` to prevent filesystem path disclosure.
+
+---
+
+## 9. Secure Image Processing Engine (Phase 4.4)
+
+### A. Architecture & Library Selection
+
+Phase 4.4 implements `ImageProcessor` (`app/processing/processors/image.py`) extending `BaseProcessor` to extract technical image attributes, geometry, orientation, multi-frame structures, and privacy-safe metadata across the allowlisted image formats (`image/jpeg`, `image/png`, `image/tiff`, `image/webp`).
+
+- **Shared Runtime (`app/processing/processors/_runtime.py`)**: `ImageProcessor` reuses `_AsyncSpoolingTempFile`, `ParserCapacityLimiter`, `spool_and_verify_stream`, and `run_spooled_in_limited_executor` directly from `_runtime.py`, preserving identical Windows-safe disk writes, shielded futures, `cancel_token` zombie-work suppression, and queue accounting without duplicating concurrency logic.
+- **Registry Concurrency Sharing**: `register_builtin_processors()` registers `PDFProcessor` and `ImageProcessor` against one shared `ParserCapacityLimiter` and single `ThreadPoolExecutor` by default so combined PDF + image workloads remain bounded by `PROCESSING_MAX_ACTIVE_PARSERS` and `PROCESSING_MAX_QUEUED_PARSERS`.
+- **Pillow Dependency (`pillow>=11.0.0,<14.0.0`, MIT-CMU)**:
+  - Provides mature header-first lazy image opening (`Image.open(..., formats=["JPEG", "PNG", "TIFF", "WEBP"])`).
+  - **Native Dependencies Notice**: Pillow prebuilt wheels bundle native C codecs (`libjpeg-turbo`, `libtiff`, `libwebp`, `zlib`). While Pillow handles decompression checks and avoids arbitrary execution, native image decoders remain C libraries; strict process/memory isolation requires container limits and Phase 5 worker processes.
+- **Strict Non-OCR Boundary**: `ImageProcessor` declares `METADATA_EXTRACTION` and `IMAGE_ANALYSIS` capabilities only. It does **not** perform OCR, AI vision inference, object detection, face recognition, classification, thumbnail generation, or image pixel modification.
+
+### B. Supported Formats & Cross-Verification
+
+1. **Pre-Stream Validation**: `supports_format(context.content_type)` accepts only `image/jpeg`, `image/png`, `image/tiff`, and `image/webp`.
+2. **Magic-Byte Inspection**: During chunked streaming, the initial 64 KiB prefix is inspected via `detect_content_type()` independently of filenames or HTTP headers. Non-image signatures (e.g. HTML, random bytes, PDF) raise `UnsupportedDocumentFormatError`; MIME contradictions raise `InvalidProcessingInputError`; conflicting filename extensions emit an advisory warning rather than trusting filenames.
+3. **Decoded Format Verification**: `Image.open(..., formats=["JPEG", "PNG", "TIFF", "WEBP"])` verifies the actual container codec (`img.format`) matches the detected MIME type.
+4. **Truncated & Corrupted Streams**: Global `ImageFile.LOAD_TRUNCATED_IMAGES` is **never** enabled. After passing dimension bounds, `img.load()` decodes each frame within limits so truncated or corrupted bitstreams fail deterministically with `CorruptedDocumentError`.
+
+### C. Decompression-Bomb Defense & Pre-Decode Limits
+
+- **Zero Global Mutable Configuration**: Process-wide globals (`Image.MAX_IMAGE_PIXELS`, `LOAD_TRUNCATED_IMAGES`, `PngImagePlugin.MAX_TEXT_CHUNK`) are never mutated globally, avoiding cross-task interference.
+- **Header-First Dimension Enforcement**: Immediately after `Image.open()` reads headers (before `img.load()` allocates pixel buffers), `_validate_frame_bounds()` enforces positive dimensions, per-axis `MAX_IMAGE_DIMENSION` (100,000 px), and `width * height <= context.limits.max_image_pixels`, raising `ProcessingResourceLimitExceededError` prior to pixel decoding.
+- **Pillow Bomb Errors**: Extremely oversized headers exceeding Pillow's built-in threshold raise `Image.DecompressionBombError`, mapped cleanly to `ProcessingResourceLimitExceededError`.
+- **Thread Memory Caveat**: Pixel-count checks bound frame dimensions cleanly, and sequential `seek()` releases prior frame buffers; however, native C codec headers or multi-megabyte compressed chunks can still allocate transient intermediate memory inside a worker thread until completion.
+
+### D. Multi-Frame Behavior, Metadata Privacy & Result Schema
+
+- **Multi-Frame & Multi-Page Bounds**: Reads `n_frames` cleanly and iterates via `img.seek()`, enforcing `frame_count <= context.limits.max_pages`, per-frame `max_image_pixels`, and a bounded cumulative decoded-pixel ceiling. Per-frame metadata lists in `metadata["frames"]` are capped at `MAX_FRAME_METADATA_ENTRIES = 64` (setting `frame_metadata_truncated = True` if exceeded).
+- **Geometry & Non-Destructive Orientation**: Extracts original `width`, `height`, `pixel_count`, EXIF `orientation` (`1..8`), and computes `display_width`/`display_height` (swapped for orientations `5..8`) while explicitly recording `orientation_applied = False`. The stored object is never modified.
+- **Privacy-Aware Allowlist**: Only allowlisted EXIF string tags (`make`, `model`, `software`, `datetime`, `datetime_original`, `datetime_digitized`, `image_description`, `artist`, `copyright`) and allowlisted container metadata keys are extracted, path-sanitized via `_sanitize_message`, and truncated at 512 characters. Raw EXIF payloads exceeding 2 MiB are omitted with a warning. `GPSInfo` (`34853`), `MakerNote` (`37500`), thumbnails, and binary blobs (including raw `icc_profile` bytes — exposed strictly as boolean `has_icc_profile`) are never persisted in `ProcessingResult`.
+- **Metadata & JSON Safety**: Invalid DPI values (`NaN`, `Inf`, `<= 0`, `> 1_000_000`, `ZeroDivisionError`) are dropped with a warning. Final serialized `metadata` is checked against `_check_json_serializable` and `context.limits.max_metadata_size_bytes`.
+- **Cancellation & Shutdown**: Mirrors Phase 4.3 guarantees — `spool_and_verify_stream` closes the reader once on `finally:` and unlinks staged temp files on any `BaseException` (`CancelledError` included); running workers retain their temp file and capacity slot until physical thread completion; `ParserCapacityLimiter.shutdown(wait=False, cancel_futures=True)` aborts queued waiters and cancels pending executor futures cleanly via `_on_cf_done`.
+
+---
+
+## 10. Deferred Work
 
 The following capabilities are intentionally deferred to subsequent roadmap phases:
-- **Phase 4.3**: PDF text extraction and metadata processing engine.
-- **Phase 4.4**: Image processing and metadata extraction engine.
-- **Phase 4.5**: Processing orchestration service and API endpoints.
-- **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis).
-- **Phase 10**: AI-based document analysis and OCR pipelines.
+- **Phase 4.5**: Processing orchestration service, result persistence wiring, and API endpoints (including FastAPI `lifespan` `close()` integration for registered processors).
+- **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis/ARQ) with OS-level worker isolation.
+- **Phase 10**: AI-based document analysis and OCR pipelines (Tesseract / vision models).
