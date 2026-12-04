@@ -66,7 +66,7 @@ _SECRET_OR_DSN_LEAK_RE = re.compile(
     r"(?:"
     r"(?:postgresql(?:\+asyncpg)?|postgres|mysql|redis|amqp|mongodb)://[^\s'\"]+"
     r"|Bearer\s+[A-Za-z0-9._-]{12,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
     r")",
     re.IGNORECASE,
 )
