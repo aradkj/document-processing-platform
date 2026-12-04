@@ -9,6 +9,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -24,10 +25,17 @@ from app.processing.exceptions import (
 logger = logging.getLogger(__name__)
 
 STREAM_CHUNK_SIZE = 65536  # 64 KiB read chunks
-MAX_DEFERRED_CLEANUP_PATHS = 256  # Bounded tracker for failed unlink retries
+MAX_DEFERRED_CLEANUP_PATHS = 256  # Bounded in-memory tracker for failed unlink retries
+MAX_DEFERRED_MANIFEST_ENTRIES = 4096  # Bounded spillover manifest entries per process
+MAX_DEFERRED_MANIFEST_BYTES = 1_048_576  # 1 MiB byte cap on persistent spillover manifest
 
 _deferred_cleanup_lock = threading.Lock()
-_deferred_cleanup_paths: set[str] = set()
+_deferred_cleanup_paths: dict[str, None] = {}
+_deferred_cleanup_overflow_count: int = 0
+_deferred_cleanup_manifest_path: str = os.path.join(
+    tempfile.gettempdir(), f"docplatform_deferred_cleanup_{os.getpid()}.manifest"
+)
+_KNOWN_TEMP_PREFIXES: tuple[str, ...] = ("pdf_proc_", "img_proc_")
 
 try:
     from app.core.config import get_settings
@@ -40,39 +48,327 @@ except Exception:
     DEFAULT_MAX_QUEUED_PARSERS = 16
 
 
+def _is_safe_deferred_target_path(raw_path: str, *, allowed_root: str | None = None) -> bool:
+    """Validate that a deferred cleanup target is a normal non-symlink file inside temp root."""
+    if not raw_path or "\x00" in raw_path or "\r" in raw_path or "\n" in raw_path:
+        return False
+    if not os.path.isabs(raw_path):
+        return False
+    abs_target = os.path.abspath(raw_path)
+    if os.path.normpath(raw_path) != abs_target:
+        return False
+    if os.path.islink(abs_target) or os.path.isdir(abs_target):
+        return False
+    if not os.path.basename(abs_target):
+        return False
+    root_dir = os.path.realpath(allowed_root or tempfile.gettempdir())
+    try:
+        real_parent = os.path.realpath(os.path.dirname(abs_target))
+        return os.path.commonpath([root_dir, real_parent]) == root_dir
+    except (OSError, ValueError):
+        return False
+
+
+def _read_manifest_entries_locked(
+    manifest_path: str,
+    *,
+    allowed_root: str | None = None,
+) -> list[str]:
+    """Read deduplicated validated paths from spillover manifest safely."""
+    if os.path.islink(manifest_path):
+        logger.warning(
+            "Ignoring symlinked deferred cleanup manifest (%s).",
+            os.path.basename(manifest_path),
+        )
+        return []
+    if not os.path.isfile(manifest_path):
+        return []
+    try:
+        seen: dict[str, None] = {}
+        rejected_corrupt = 0
+        rejected_unsafe = 0
+        with open(manifest_path, "rb") as fh:
+            for raw_line in fh:
+                try:
+                    decoded = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    rejected_corrupt += 1
+                    continue
+                entry = decoded.strip()
+                if not entry:
+                    continue
+                if not _is_safe_deferred_target_path(entry, allowed_root=allowed_root):
+                    rejected_unsafe += 1
+                    continue
+                seen[os.path.abspath(entry)] = None
+        if rejected_corrupt > 0 or rejected_unsafe > 0:
+            logger.warning(
+                "Filtered invalid deferred cleanup manifest entries (%s): corrupt=%d unsafe=%d",
+                os.path.basename(manifest_path),
+                rejected_corrupt,
+                rejected_unsafe,
+            )
+        return list(seen.keys())
+    except OSError as exc:
+        logger.warning(
+            "Unable to read deferred cleanup manifest (%s): %s",
+            os.path.basename(manifest_path),
+            _sanitize_message(str(exc)),
+        )
+        return []
+
+
+def _write_manifest_entries_locked(manifest_path: str, entries: list[str]) -> bool:
+    """Atomically write bounded manifest entries or remove manifest if empty."""
+    if os.path.islink(manifest_path):
+        logger.error(
+            "Refusing to overwrite symlinked deferred cleanup manifest (%s).",
+            os.path.basename(manifest_path),
+        )
+        return False
+
+    bounded = [
+        e for e in entries[-MAX_DEFERRED_MANIFEST_ENTRIES:] if _is_safe_deferred_target_path(e)
+    ]
+    if bounded:
+        payload = ("\n".join(bounded) + "\n").encode("utf-8")
+        if len(payload) > MAX_DEFERRED_MANIFEST_BYTES:
+            while bounded and len(("\n".join(bounded) + "\n").encode("utf-8")) > (
+                MAX_DEFERRED_MANIFEST_BYTES
+            ):
+                bounded.pop(0)
+            payload = ("\n".join(bounded) + "\n").encode("utf-8") if bounded else b""
+    else:
+        payload = b""
+
+    if not bounded:
+        try:
+            os.unlink(manifest_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning(
+                "Unable to remove empty deferred cleanup manifest (%s): %s",
+                os.path.basename(manifest_path),
+                _sanitize_message(str(exc)),
+            )
+        return True
+
+    manifest_dir = os.path.dirname(manifest_path) or tempfile.gettempdir()
+    tmp_path: str | None = None
+    try:
+        os.makedirs(manifest_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            delete=False,
+            dir=manifest_dir,
+            prefix="cleanup_mf_",
+            suffix=".tmp",
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(payload)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, manifest_path)
+        tmp_path = None
+        return True
+    except OSError as exc:
+        logger.error(
+            "Failed updating deferred cleanup manifest (%s): %s",
+            os.path.basename(manifest_path),
+            _sanitize_message(str(exc)),
+        )
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _spill_path_to_manifest_locked(spilled_path: str) -> bool:
+    """Persist an overflowed deferred cleanup path into the bounded spillover manifest."""
+    if not _is_safe_deferred_target_path(spilled_path):
+        logger.warning(
+            "Skipped spilling unsafe deferred cleanup path to manifest (file=%s).",
+            os.path.basename(spilled_path),
+        )
+        return False
+    normalized_spilled = os.path.abspath(spilled_path)
+    existing = _read_manifest_entries_locked(_deferred_cleanup_manifest_path)
+    if normalized_spilled not in existing:
+        if len(existing) >= MAX_DEFERRED_MANIFEST_ENTRIES:
+            logger.error(
+                "Deferred cleanup spillover manifest saturated (%d entries); "
+                "operational scavenging required for temp file (%s).",
+                MAX_DEFERRED_MANIFEST_ENTRIES,
+                os.path.basename(normalized_spilled),
+            )
+        existing.append(normalized_spilled)
+    return _write_manifest_entries_locked(_deferred_cleanup_manifest_path, existing)
+
+
 def _record_deferred_cleanup(path: str) -> None:
-    """Record a failed temp-file unlink path for bounded deferred retry."""
+    """Record a failed temp-file unlink path with bounded spillover overflow recovery."""
+    global _deferred_cleanup_overflow_count
     with _deferred_cleanup_lock:
+        if path in _deferred_cleanup_paths:
+            return
         if len(_deferred_cleanup_paths) >= MAX_DEFERRED_CLEANUP_PATHS:
-            # Drop oldest arbitrary element to keep set strictly memory-bounded
-            _deferred_cleanup_paths.pop()
-        _deferred_cleanup_paths.add(path)
+            # FIFO eviction: spill oldest tracked path to persistent manifest rather than dropping
+            oldest = next(iter(_deferred_cleanup_paths))
+            del _deferred_cleanup_paths[oldest]
+            _deferred_cleanup_overflow_count += 1
+            persisted = _spill_path_to_manifest_locked(oldest)
+            logger.warning(
+                "Deferred temp-file cleanup cache saturated (%d entries); spilled file=%s "
+                "to manifest (persisted=%s, overflow_total=%d).",
+                MAX_DEFERRED_CLEANUP_PATHS,
+                os.path.basename(oldest),
+                persisted,
+                _deferred_cleanup_overflow_count,
+            )
+        _deferred_cleanup_paths[path] = None
 
 
 def get_deferred_cleanup_count() -> int:
-    """Return number of temp paths currently awaiting deferred cleanup retry."""
+    """Return total failed-unlink temp paths tracked in memory and spillover manifest."""
     with _deferred_cleanup_lock:
-        return len(_deferred_cleanup_paths)
+        manifest_entries = _read_manifest_entries_locked(_deferred_cleanup_manifest_path)
+        combined = set(_deferred_cleanup_paths.keys()) | set(manifest_entries)
+        return len(combined)
+
+
+def get_deferred_cleanup_stats() -> dict[str, int]:
+    """Expose observability counters for in-memory retries, overflow events, and manifest."""
+    with _deferred_cleanup_lock:
+        manifest_entries = _read_manifest_entries_locked(_deferred_cleanup_manifest_path)
+        return {
+            "tracked_count": len(_deferred_cleanup_paths),
+            "overflow_count": _deferred_cleanup_overflow_count,
+            "manifest_count": len(manifest_entries),
+        }
 
 
 def drain_deferred_temp_cleanups() -> tuple[int, int]:
-    """Retry unlinking any previously locked/failed temp files.
+    """Retry unlinking any previously locked/failed temp files in memory and manifest.
 
     Returns:
         tuple[cleaned_count, remaining_failed_count]
     """
+    global _deferred_cleanup_overflow_count
     with _deferred_cleanup_lock:
-        candidates = list(_deferred_cleanup_paths)
+        memory_candidates = list(_deferred_cleanup_paths.keys())
+        manifest_path = _deferred_cleanup_manifest_path
+        manifest_candidates = _read_manifest_entries_locked(manifest_path)
 
+    # Retry outside lock so OS syscalls do not stall concurrent threads
     cleaned = 0
-    for path in candidates:
+    remaining_manifest: list[str] = []
+    seen_done: set[str] = set()
+    manifest_candidates_set = set(manifest_candidates)
+
+    for path in memory_candidates:
         if _safe_unlink(path, record_on_failure=False):
-            with _deferred_cleanup_lock:
-                _deferred_cleanup_paths.discard(path)
+            seen_done.add(path)
             cleaned += 1
 
+    for path in manifest_candidates:
+        if path in seen_done:
+            continue
+        if _safe_unlink(path, record_on_failure=False):
+            seen_done.add(path)
+            cleaned += 1
+        else:
+            remaining_manifest.append(path)
+
     with _deferred_cleanup_lock:
-        remaining = len(_deferred_cleanup_paths)
+        for path in seen_done:
+            _deferred_cleanup_paths.pop(path, None)
+        # Merge any entries spilled concurrently onto disk while unlinking ran outside the lock
+        latest_disk_entries = _read_manifest_entries_locked(manifest_path)
+        concurrent_spills = [
+            entry
+            for entry in latest_disk_entries
+            if entry not in manifest_candidates_set and entry not in seen_done
+        ]
+        merged_manifest = list(dict.fromkeys([*remaining_manifest, *concurrent_spills]))
+        _write_manifest_entries_locked(manifest_path, merged_manifest)
+        if not _deferred_cleanup_paths and not merged_manifest:
+            _deferred_cleanup_overflow_count = 0
+        remaining_total = len(set(_deferred_cleanup_paths.keys()) | set(merged_manifest))
+    return cleaned, remaining_total
+
+
+def scavenge_stale_temp_files(
+    temp_dir: str | None = None,
+    *,
+    prefixes: tuple[str, ...] = _KNOWN_TEMP_PREFIXES,
+    min_age_seconds: float = 3600.0,
+) -> tuple[int, int]:
+    """Safely scavenge leftover manifest entries and old orphaned regular processor temp files.
+
+    Never recurses into subdirectories and ignores symlinks. Strictly matches known
+    processor temp prefixes and minimum age threshold to avoid touching active jobs.
+    Also safely scavenges expired process-specific spillover manifests left behind by
+    exited/crashed worker processes without touching this process's active manifest.
+
+    Returns:
+        tuple[cleaned_count, remaining_tracked_count]
+    """
+    cleaned, remaining = drain_deferred_temp_cleanups()
+    target_dir = temp_dir or tempfile.gettempdir()
+    cutoff = time.time() - max(0.0, min_age_seconds)
+    own_manifest_abs = os.path.abspath(_deferred_cleanup_manifest_path)
+
+    try:
+        entries = list(os.scandir(target_dir))
+    except OSError:
+        return cleaned, remaining
+
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if st.st_mtime > cutoff:
+                continue
+
+            if entry.name.startswith(prefixes):
+                if _safe_unlink(entry.path, record_on_failure=False):
+                    cleaned += 1
+            elif (
+                entry.name.startswith("docplatform_deferred_cleanup_")
+                and entry.name.endswith(".manifest")
+                and os.path.abspath(entry.path) != own_manifest_abs
+            ):
+                orphan_entries = _read_manifest_entries_locked(entry.path, allowed_root=target_dir)
+                leftover: list[str] = []
+                for orphan_target in orphan_entries:
+                    try:
+                        if os.path.islink(orphan_target):
+                            continue
+                        if not os.path.exists(orphan_target):
+                            continue
+                        t_stat = os.stat(orphan_target, follow_symlinks=False)
+                        if t_stat.st_mtime <= cutoff:
+                            if _safe_unlink(orphan_target, record_on_failure=False):
+                                cleaned += 1
+                            else:
+                                leftover.append(orphan_target)
+                        else:
+                            leftover.append(orphan_target)
+                    except OSError:
+                        continue
+                if not leftover and _safe_unlink(entry.path, record_on_failure=False):
+                    cleaned += 1
+        except OSError:
+            continue
+
     return cleaned, remaining
 
 

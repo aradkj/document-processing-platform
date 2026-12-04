@@ -496,12 +496,12 @@ Phase 4.5 introduces `ProcessingOrchestrator` (`app/services/processing_orchestr
 ### C. Application Runtime Ownership & Temp-File Cleanup Hardening
 
 - **`ProcessingRuntime` & Multi-Stage Shutdown (`app/processing/runtime.py`, `app/main.py`)**: `app/main.py` initializes `ProcessingRuntime.from_settings(settings)` at startup (`app.state.processing_runtime`), owning one `ProcessorRegistry`, one shared `ParserCapacityLimiter`, and one single `ThreadPoolExecutor` shared across `PDFProcessor` and `ImageProcessor`. Every active workflow is tracked via `acquire_orchestration_slot()` (`_active_tasks` + `_active_orchestrations`). During shutdown (`ProcessingRuntime.shutdown()`):
-  1. New orchestrations are rejected immediately (`_is_shutdown = True` -> `OrchestrationShutdownError`).
+  1. An immediate synchronous admission barrier (`begin_shutdown()` under `_sync_lock`) sets `_is_shutdown = True` before awaiting `state_lock`, rejecting concurrent entrants deterministically; active counts and closure flags remain synchronized across `_sync_lock` and `state_lock`.
   2. Active orchestrations receive a bounded graceful drain window (`drain_timeout`).
   3. If `drain_timeout` expires while workflows remain active, Stage 2 triggers `ParserCapacityLimiter.abort_waiting()`, cancels tracked active tasks, and waits up to `cancel_grace_timeout` for reader cleanup and shielded DB cancellation persistence. If any workflow still refuses to terminate, `shutdown()` raises `OrchestrationShutdownError(code="RUNTIME_SHUTDOWN_INCOMPLETE")` and `lifespan()` skips `storage.close()` / `close_engine()` while dependencies remain in use.
   4. Once `_active_orchestrations == 0`, `self._limiter.shutdown(...)` runs off the event loop via `asyncio.to_thread(...)`, propagating any executor shutdown error while still closing storage and DB engine cleanly.
 - **Parser Queue Zero-Queue Semantics (`_runtime.py`)**: `ParserCapacityLimiter.acquire_slot()` permits immediate active slot acquisition (`not sem.locked()`) before evaluating `_queued_count >= max_queued`, ensuring valid `PROCESSING_MAX_QUEUED_PARSERS=0` limits allow active worker slots while rejecting overflow immediately (`ParserCapacityExceededError`). Concurrent executor shutdown `RuntimeError` during `submit()` maps cleanly to `ParserLimiterShutdownError` (`503`).
-- **Temp-File Cleanup Hardening (`_runtime.py`)**: `_safe_unlink()` returns a boolean indicating actual removal and records stubborn/locked paths into a bounded retry buffer (`MAX_DEFERRED_CLEANUP_PATHS = 256`); `_AsyncSpoolingTempFile.cleanup()` marks `_unlinked = True` only on confirmed removal; `ProcessingRuntime.shutdown()` invokes `drain_deferred_temp_cleanups()` after worker threads join.
+- **Temp-File Cleanup Hardening & Overflow Manifest (`_runtime.py`)**: `_safe_unlink()` returns a boolean indicating actual removal and records stubborn/locked paths into a FIFO bounded retry cache (`MAX_DEFERRED_CLEANUP_PATHS = 256`); on cache saturation, evicted paths spill explicitly to a bounded per-process cleanup manifest (`_deferred_cleanup_manifest_path`) with explicit overflow counters and sanitized warning logs rather than silent loss. `_AsyncSpoolingTempFile.cleanup()` marks `_unlinked = True` only on confirmed removal; `ProcessingRuntime.shutdown()` invokes `drain_deferred_temp_cleanups()`, and `scavenge_stale_temp_files()` provides startup operational recovery.
 
 ---
 
@@ -527,8 +527,19 @@ Phase 4.6 exposes `ProcessingOrchestrator` via authenticated REST endpoints moun
 
 ---
 
-## 13. Deferred Work
+## 13. Durable Job Queue & Worker Runtime Foundation (Phase 5.1)
+
+Phase 5.1 implements a PostgreSQL-native durable queue and independent OS worker runtime without changing the synchronous Phase 4.6 REST API contract:
+
+- **Queue Storage (`ProcessingJob`, migration `0015_durable_processing_jobs`)**: Stores job delivery state (`queued`, `claimed`, `retry_scheduled`, `completed`, `dead`), attempt bounds, `available_at` backoff scheduling, `worker_id`, `claim_token`, monotonically increasing `fencing_token`, lease expiration timestamps, and diagnostic error summaries alongside partial indexes for `SKIP LOCKED` claims and stale-lease recovery. Database triggers enforce valid transitions, strictly advancing fencing tokens on claim, and terminal immutability (permitting only optional `admin_note` triage).
+- **Atomic Claim & At-Least-Once Execution (`ProcessingQueueService`, `ProcessingOrchestrator.process_existing_execution`)**: Multiple workers claim disjoint due jobs concurrently via `SELECT ... FOR UPDATE OF processing_jobs SKIP LOCKED`, hold zero database locks during storage streaming and thread parsing, renew leases via background asyncio heartbeats checking `(claim_token, fencing_token)`, and persist `DocumentProcessing -> succeeded` alongside `ProcessingJob -> completed` inside one canonical lock-ordered transaction (`Document -> DocumentProcessing -> ProcessingJob`).
+- **Worker Process & Shutdown (`app/workers/`)**: Dedicated `python -m app.workers` processes initialize isolated `StorageBackend`, `ProcessingRuntime`, database pool, polling/backpressure loop, stale-lease recovery loop, startup temp-file scavenging (with PID-scoped spillover manifests validated strictly within temp root), and `SIGINT`/`SIGTERM` multi-stage drain and safe job release. See [docs/worker-operations.md](file:///c:/docker/OCR/docs/worker-operations.md) for deployment and tuning details.
+- **Phase 5.1 -> Phase 5.2 API Boundary**: `POST /api/v1/documents/{document_id}/processing` intentionally remains synchronous `200 OK` in Phase 5.1. Phase 5.2 will perform JWT authentication and document ownership verification in the FastAPI layer and call `ProcessingQueueService.submit_document_job()` to enqueue queued jobs atomically for `202 Accepted` dispatch without exposing internal `claim_token` or `fencing_token` fields externally.
+
+---
+
+## 14. Deferred Work
 
 The following capabilities are intentionally deferred to subsequent roadmap phases:
-- **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis/ARQ) with asynchronous `202 Accepted` dispatch and OS-level worker isolation.
+- **Phase 5.2+**: Migrating `POST /api/v1/documents/{document_id}/processing` to asynchronous `202 Accepted` queue dispatch and optional public queue-status extensions.
 - **Phase 10**: AI-based document analysis and OCR pipelines (Tesseract / vision models).

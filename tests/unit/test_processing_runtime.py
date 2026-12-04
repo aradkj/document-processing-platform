@@ -590,3 +590,110 @@ async def test_cancellation_of_shutdown_preserves_state_and_allows_retry() -> No
     await wf_task
     await rt.shutdown()
     assert rt.is_closed is True
+
+
+@pytest.mark.asyncio
+async def test_runtime_cross_thread_shutdown_admission_barrier_deterministic() -> None:
+    """Verify deterministic cross-thread begin_shutdown barrier + reentrant slots + loop guard."""
+    rt = ProcessingRuntime(
+        max_active_parsers=1, max_queued_parsers=1, max_concurrent_orchestrations=4
+    )
+    try:
+        # 1. Reentrant acquisition in the same task refcounts cleanly
+        async with rt.acquire_orchestration_slot():
+            assert rt.active_orchestrations == 1
+            async with rt.acquire_orchestration_slot():
+                assert rt.active_orchestrations == 2
+            assert rt.active_orchestrations == 1
+        assert rt.active_orchestrations == 0
+
+        # 2. Cross-thread begin_shutdown barrier prevents post-shutdown admission reliably
+        loop = asyncio.get_running_loop()
+        barrier = threading.Barrier(2)
+
+        def _shutdown_thread() -> None:
+            barrier.wait(timeout=3.0)
+            rt.begin_shutdown()
+
+        sd_thread = threading.Thread(target=_shutdown_thread)
+        sd_thread.start()
+        barrier.wait(timeout=3.0)
+        sd_thread.join(timeout=3.0)
+        assert rt.is_shutdown is True
+
+        with pytest.raises(OrchestrationShutdownError):
+            async with rt.acquire_orchestration_slot():
+                pass
+        assert rt.active_orchestrations == 0
+        _ = loop
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runtime_double_cancellation_in_slot_never_leaks_active_count() -> None:
+    """Verify double cancellation during exit/contended state_lock never leaks active count."""
+    rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+    try:
+        entered = asyncio.Event()
+        state_lock, _, _ = rt._get_loop_primitives()
+
+        async def worker() -> None:
+            async with rt.acquire_orchestration_slot():
+                entered.set()
+                await asyncio.Future()
+
+        t = asyncio.create_task(worker())
+        await entered.wait()
+        assert rt.active_orchestrations == 1
+
+        # Hold state_lock while double-cancelling worker -> synchronous finally still decrements
+        await state_lock.acquire()
+        t.cancel()
+        t.cancel()
+        state_lock.release()
+
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        assert rt.active_orchestrations == 0
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runtime_rejects_loop_rebinding_while_active() -> None:
+    """Calling _get_loop_primitives from another loop while work is active raises RuntimeError."""
+    rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wf() -> None:
+        async with rt.acquire_orchestration_slot():
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(wf())
+    await entered.wait()
+
+    other_loop_error: list[BaseException] = []
+
+    def _other_loop_thread() -> None:
+        async def _probe() -> None:
+            async with rt.acquire_orchestration_slot():
+                pass
+
+        try:
+            asyncio.run(_probe())
+        except BaseException as exc:
+            other_loop_error.append(exc)
+
+    t = threading.Thread(target=_other_loop_thread)
+    t.start()
+    t.join(timeout=3.0)
+    release.set()
+    await task
+    await rt.shutdown()
+
+    assert len(other_loop_error) == 1
+    assert isinstance(other_loop_error[0], RuntimeError)
+    assert "cannot be rebound" in str(other_loop_error[0])

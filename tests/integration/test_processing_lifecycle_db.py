@@ -2409,27 +2409,30 @@ async def test_migration_fresh_database_chain_to_head() -> None:
         # Run complete migration chain from base to head
         await asyncio.to_thread(command.upgrade, cfg, "head")
 
-        # Verify exactly one head exists and matches 0014
+        # Verify exactly one head exists and matches 0015
         script = ScriptDirectory.from_config(cfg)
         heads = script.get_heads()
         assert len(heads) == 1
-        assert heads[0] == "0014_doc_proc_terminal_immut"
+        assert heads[0] == "0015_durable_processing_jobs"
 
-        # Verify isolated database tables and trigger exist
+        # Verify isolated database tables and triggers exist
         isolated_engine = create_async_engine(isolated_url)
         async with isolated_engine.connect() as conn:
             # Check version
             res_ver = await conn.execute(text("SELECT version_num FROM alembic_version;"))
-            assert res_ver.scalar() == "0014_doc_proc_terminal_immut"
+            assert res_ver.scalar() == "0015_durable_processing_jobs"
 
-            # Check trigger exists
+            # Check lifecycle and queue triggers exist
             res_trg = await conn.execute(
                 text(
                     "SELECT count(*) FROM pg_trigger "
-                    "WHERE tgname = 'trg_document_processings_transitions';"
+                    "WHERE tgname IN ("
+                    "'trg_document_processings_transitions', "
+                    "'trg_processing_jobs_transitions'"
+                    ");"
                 )
             )
-            assert res_trg.scalar() == 1
+            assert res_trg.scalar() == 2
         await isolated_engine.dispose()
     finally:
         # Tear down isolated database cleanly

@@ -305,14 +305,169 @@ class ProcessingOrchestrator:
                 return await self._execute_workflow(document_id, corr_id)
         return await self._execute_workflow(document_id, corr_id)
 
+    async def process_existing_execution(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        document_id: uuid.UUID | None = None,
+        correlation_id: str | None = None,
+        persist_failure_on_error: bool = False,
+        persist_cancellation_on_cancel: bool = False,
+        on_before_commit_completion: (
+            Callable[[AsyncSession, DocumentProcessing], Awaitable[None]] | None
+        ) = None,
+    ) -> OrchestrationOutcome:
+        """Execute processing for an existing durable DocumentProcessing execution.
+
+        Reuses the shared Phase 4 storage, format-detection, processor, and result
+        validation pipeline while allowing workers to atomically couple completion
+        persistence with queue ownership verification in the same PostgreSQL commit.
+        """
+        corr_id = correlation_id or secrets.token_hex(16)
+        await self._emit_stage("before_acquire", execution_id)
+
+        if self._runtime is not None:
+            async with self._runtime.acquire_orchestration_slot():
+                return await self._execute_existing_workflow(
+                    execution_id=execution_id,
+                    expected_document_id=document_id,
+                    corr_id=corr_id,
+                    persist_failure_on_error=persist_failure_on_error,
+                    persist_cancellation_on_cancel=persist_cancellation_on_cancel,
+                    on_before_commit_completion=on_before_commit_completion,
+                )
+        return await self._execute_existing_workflow(
+            execution_id=execution_id,
+            expected_document_id=document_id,
+            corr_id=corr_id,
+            persist_failure_on_error=persist_failure_on_error,
+            persist_cancellation_on_cancel=persist_cancellation_on_cancel,
+            on_before_commit_completion=on_before_commit_completion,
+        )
+
+    async def _run_storage_and_processor(
+        self,
+        *,
+        snapshot: _DocumentSnapshot,
+        processor: BaseProcessor,
+        execution_id: uuid.UUID,
+        corr_id: str,
+    ) -> ProcessingResult:
+        """Open stored object once, detect format, execute processor, and validate result."""
+        raw_reader: StoredObjectReader | None = None
+        detected_reader: StoredObjectReader | None = None
+        try:
+            raw_reader = await self._storage.open(snapshot.storage_key)
+            await self._emit_stage("after_storage_open", execution_id)
+
+            detection = await self._detector.detect(raw_reader)
+            detected_reader = detection.reader
+            detected_mime = detection.content_type.strip().lower()
+            persisted_mime = snapshot.content_type.strip().lower()
+
+            if detected_mime != persisted_mime:
+                raise InvalidProcessingInputError(
+                    f"Detected format '{detected_mime}' does not match "
+                    f"persisted document content type '{persisted_mime}'."
+                )
+
+            resolved = self._registry.get_processor_for_format(detected_mime)
+            if resolved.name != processor.name or resolved.version != processor.version:
+                raise ProcessorExecutionError(
+                    f"Resolved processor '{resolved.name}:{resolved.version}' "
+                    f"conflicts with scheduled '{processor.name}:{processor.version}'."
+                )
+
+            limits = self._limits_provider()
+            context = ProcessingContext(
+                document_id=snapshot.document_id,
+                original_filename=snapshot.original_filename,
+                content_type=detected_mime,
+                size_bytes=snapshot.size_bytes,
+                sha256=snapshot.sha256,
+                reader=detected_reader,
+                limits=limits,
+                correlation_id=corr_id,
+                metadata={"execution_id": str(execution_id)},
+            )
+
+            await self._emit_stage("before_processor", execution_id)
+            result = await processor.process(context)
+        finally:
+            if detected_reader is not None:
+                try:
+                    if not detected_reader.closed:
+                        detected_reader.close()
+                except Exception:
+                    pass
+            if raw_reader is not None:
+                try:
+                    if not raw_reader.closed:
+                        raw_reader.close()
+                except Exception:
+                    pass
+
+        await self._emit_stage("before_result_validation", execution_id)
+        self._validate_result(
+            result=result,
+            expected_processor=processor,
+            limits=limits,
+            snapshot=snapshot,
+        )
+        return result
+
+    async def _finalize_workflow_error(
+        self,
+        exc: Exception,
+        *,
+        document_id: uuid.UUID | None,
+        execution_id: uuid.UUID | None,
+        corr_id: str,
+        persist_failure_on_error: bool,
+    ) -> None:
+        """Handle deletion re-checks, optional failure persistence, and safe exception mapping."""
+        if execution_id is not None and document_id is not None:
+            if isinstance(exc, StorageObjectNotFoundError):
+                handled_deletion = await self._check_deletion_after_missing_storage(
+                    document_id=document_id,
+                    execution_id=execution_id,
+                    corr_id=corr_id,
+                )
+                if handled_deletion is not None:
+                    raise handled_deletion from exc
+
+            if (
+                persist_failure_on_error
+                and not isinstance(exc, DocumentNotFoundError)
+                and getattr(exc, "code", None) != "JOB_LEASE_LOST"
+            ):
+                err_code, err_msg = map_exception_to_error_details(exc)
+                await self._persist_failure_safe(
+                    document_id=document_id,
+                    execution_id=execution_id,
+                    error_code=err_code,
+                    error_message=err_msg,
+                    corr_id=corr_id,
+                )
+        if isinstance(exc, StorageObjectNotFoundError):
+            raise StorageAccessOrchestrationError(
+                "Stored document binary object was not found.",
+                code="STORAGE_OBJECT_NOT_FOUND",
+                execution_id=execution_id,
+            ) from exc
+        if isinstance(exc, StorageError):
+            raise StorageAccessOrchestrationError(
+                "Storage backend failure during processing.",
+                code="STORAGE_BACKEND_ERROR",
+                execution_id=execution_id,
+            ) from exc
+
     async def _execute_workflow(
         self,
         document_id: uuid.UUID,
         corr_id: str,
     ) -> OrchestrationOutcome:
         execution_id: uuid.UUID | None = None
-        raw_reader: StoredObjectReader | None = None
-        detected_reader: StoredObjectReader | None = None
 
         try:
             # Step 1 & Step 2: Validate document, resolve candidate processor, create pending run
@@ -329,66 +484,12 @@ class ProcessingOrchestrator:
             )
             await self._emit_stage("after_running", execution_id)
 
-            # Steps 4-7: Outside DB locks/transactions: open, detect, cross-verify, parse
-            try:
-                raw_reader = await self._storage.open(snapshot.storage_key)
-                await self._emit_stage("after_storage_open", execution_id)
-
-                detection = await self._detector.detect(raw_reader)
-                detected_reader = detection.reader
-                detected_mime = detection.content_type.strip().lower()
-                persisted_mime = snapshot.content_type.strip().lower()
-
-                if detected_mime != persisted_mime:
-                    raise InvalidProcessingInputError(
-                        f"Detected format '{detected_mime}' does not match "
-                        f"persisted document content type '{persisted_mime}'."
-                    )
-
-                resolved = self._registry.get_processor_for_format(detected_mime)
-                if resolved.name != processor.name or resolved.version != processor.version:
-                    raise ProcessorExecutionError(
-                        f"Resolved processor '{resolved.name}:{resolved.version}' "
-                        f"conflicts with scheduled '{processor.name}:{processor.version}'."
-                    )
-
-                limits = self._limits_provider()
-                context = ProcessingContext(
-                    document_id=snapshot.document_id,
-                    original_filename=snapshot.original_filename,
-                    content_type=detected_mime,
-                    size_bytes=snapshot.size_bytes,
-                    sha256=snapshot.sha256,
-                    reader=detected_reader,
-                    limits=limits,
-                    correlation_id=corr_id,
-                    metadata={"execution_id": str(execution_id)},
-                )
-
-                await self._emit_stage("before_processor", execution_id)
-                result = await processor.process(context)
-            finally:
-                # Close reader exactly once regardless of outcome
-                if detected_reader is not None:
-                    try:
-                        if not detected_reader.closed:
-                            detected_reader.close()
-                    except Exception:
-                        pass
-                if raw_reader is not None:
-                    try:
-                        if not raw_reader.closed:
-                            raw_reader.close()
-                    except Exception:
-                        pass
-
-            # Step 8: Validate result payload & size ceiling
-            await self._emit_stage("before_result_validation", execution_id)
-            self._validate_result(
-                result=result,
-                expected_processor=processor,
-                limits=limits,
+            # Steps 4-8: Outside DB locks/transactions: open, detect, parse, validate
+            result = await self._run_storage_and_processor(
                 snapshot=snapshot,
+                processor=processor,
+                execution_id=execution_id,
+                corr_id=corr_id,
             )
 
             # Step 9: Persist validated result atomically in short transaction
@@ -414,39 +515,196 @@ class ProcessingOrchestrator:
                 )
             raise
         except Exception as exc:
-            if execution_id is not None:
-                # Re-check whether missing storage object resulted from concurrent document deletion
-                if isinstance(exc, StorageObjectNotFoundError):
-                    handled_deletion = await self._check_deletion_after_missing_storage(
-                        document_id=document_id,
-                        execution_id=execution_id,
-                        corr_id=corr_id,
-                    )
-                    if handled_deletion is not None:
-                        raise handled_deletion from exc
-
-                if not isinstance(exc, DocumentNotFoundError):
-                    err_code, err_msg = map_exception_to_error_details(exc)
-                    await self._persist_failure_safe(
-                        document_id=document_id,
-                        execution_id=execution_id,
-                        error_code=err_code,
-                        error_message=err_msg,
-                        corr_id=corr_id,
-                    )
-            if isinstance(exc, StorageObjectNotFoundError):
-                raise StorageAccessOrchestrationError(
-                    "Stored document binary object was not found.",
-                    code="STORAGE_OBJECT_NOT_FOUND",
-                    execution_id=execution_id,
-                ) from exc
-            if isinstance(exc, StorageError):
-                raise StorageAccessOrchestrationError(
-                    "Storage backend failure during processing.",
-                    code="STORAGE_BACKEND_ERROR",
-                    execution_id=execution_id,
-                ) from exc
+            await self._finalize_workflow_error(
+                exc,
+                document_id=document_id,
+                execution_id=execution_id,
+                corr_id=corr_id,
+                persist_failure_on_error=True,
+            )
             raise
+
+    async def _execute_existing_workflow(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        expected_document_id: uuid.UUID | None,
+        corr_id: str,
+        persist_failure_on_error: bool,
+        persist_cancellation_on_cancel: bool,
+        on_before_commit_completion: (
+            Callable[[AsyncSession, DocumentProcessing], Awaitable[None]] | None
+        ),
+    ) -> OrchestrationOutcome:
+        resolved_doc_id = expected_document_id
+        try:
+            (
+                snapshot,
+                processor,
+                existing_exec,
+                already_succeeded_result,
+            ) = await self._prepare_and_start_execution(
+                execution_id=execution_id,
+                expected_document_id=expected_document_id,
+                on_before_commit_already_succeeded=on_before_commit_completion,
+            )
+            resolved_doc_id = snapshot.document_id
+            if already_succeeded_result is not None:
+                return OrchestrationOutcome(
+                    execution=existing_exec,
+                    result=already_succeeded_result,
+                    correlation_id=corr_id,
+                )
+
+            assert processor is not None
+            await self._emit_stage("after_running", execution_id)
+
+            result = await self._run_storage_and_processor(
+                snapshot=snapshot,
+                processor=processor,
+                execution_id=execution_id,
+                corr_id=corr_id,
+            )
+
+            await self._emit_stage("before_result_persist", execution_id)
+            completed_exec = await self._persist_completion_safe(
+                document_id=snapshot.document_id,
+                execution_id=execution_id,
+                result=result,
+                corr_id=corr_id,
+                on_before_commit=on_before_commit_completion,
+            )
+            return OrchestrationOutcome(
+                execution=completed_exec,
+                result=result,
+                correlation_id=corr_id,
+            )
+        except asyncio.CancelledError:
+            if persist_cancellation_on_cancel and resolved_doc_id is not None:
+                await self._handle_cancellation(
+                    document_id=resolved_doc_id,
+                    execution_id=execution_id,
+                    corr_id=corr_id,
+                )
+            raise
+        except Exception as exc:
+            await self._finalize_workflow_error(
+                exc,
+                document_id=resolved_doc_id,
+                execution_id=execution_id,
+                corr_id=corr_id,
+                persist_failure_on_error=persist_failure_on_error,
+            )
+            raise
+
+    async def _prepare_and_start_execution(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        expected_document_id: uuid.UUID | None,
+        on_before_commit_already_succeeded: (
+            Callable[[AsyncSession, DocumentProcessing], Awaitable[None]] | None
+        ),
+    ) -> tuple[
+        _DocumentSnapshot,
+        BaseProcessor | None,
+        DocumentProcessing,
+        ProcessingResult | None,
+    ]:
+        """Prepare an existing execution under canonical Document -> DocumentProcessing locks."""
+        async with self._session_factory() as session:
+            try:
+                exec_lookup = await self._lifecycle.get_execution(session, execution_id)
+                if exec_lookup is None or (
+                    expected_document_id is not None
+                    and exec_lookup.document_id != expected_document_id
+                ):
+                    raise ProcessingExecutionNotFoundError(
+                        f"Processing execution '{execution_id}' not found."
+                    )
+
+                target_doc_id = exec_lookup.document_id
+                # Canonical lock ordering: Document -> DocumentProcessing
+                doc_res = await session.execute(
+                    select(Document).where(Document.id == target_doc_id).with_for_update()
+                )
+                doc = doc_res.scalar_one_or_none()
+                if doc is None:
+                    raise DocumentNotFoundError(f"Document '{target_doc_id}' not found.")
+
+                exec_res = await session.execute(
+                    select(DocumentProcessing)
+                    .where(DocumentProcessing.id == execution_id)
+                    .with_for_update()
+                )
+                execution = exec_res.scalar_one_or_none()
+                if execution is None:
+                    raise ProcessingExecutionNotFoundError(
+                        f"Processing execution '{execution_id}' not found."
+                    )
+
+                snapshot = _DocumentSnapshot(
+                    document_id=doc.id,
+                    storage_key=doc.storage_key,
+                    content_type=doc.content_type,
+                    original_filename=doc.original_filename,
+                    size_bytes=doc.size_bytes,
+                    sha256=doc.sha256,
+                )
+
+                current_status = ProcessingLifecycleStatus(execution.status)
+                if doc.deletion_pending_at is not None:
+                    if current_status in (
+                        ProcessingLifecycleStatus.PENDING,
+                        ProcessingLifecycleStatus.RUNNING,
+                    ):
+                        await self._lifecycle.cancel_execution(
+                            session,
+                            execution_id,
+                            reason="Document is pending deletion before worker execution.",
+                        )
+                        await session.commit()
+                    raise DocumentPendingDeletionError(
+                        f"Cannot process document '{doc.id}' because it is pending deletion."
+                    )
+
+                if current_status == ProcessingLifecycleStatus.SUCCEEDED:
+                    if execution.result is None:
+                        raise ProcessingResultNotFoundError(
+                            "Execution succeeded without persisted result payload.",
+                            execution_id=execution.id,
+                        )
+                    validated = ProcessingResult.model_validate(execution.result)
+                    _validate_no_internal_leaks(
+                        validated.to_dict(),
+                        storage_key=snapshot.storage_key,
+                        sha256=snapshot.sha256,
+                    )
+                    if on_before_commit_already_succeeded is not None:
+                        await on_before_commit_already_succeeded(session, execution)
+                        await session.commit()
+                    return snapshot, None, execution, validated
+
+                if current_status in (
+                    ProcessingLifecycleStatus.FAILED,
+                    ProcessingLifecycleStatus.CANCELLED,
+                ):
+                    raise ProcessingTerminalStateError(
+                        f"Execution '{execution_id}' is already in terminal state "
+                        f"'{current_status.value}'."
+                    )
+
+                processor = self._registry.get_processor_for_format(snapshot.content_type)
+                if current_status == ProcessingLifecycleStatus.PENDING:
+                    execution = await self._lifecycle.start_execution(session, execution_id)
+                    await session.commit()
+                else:
+                    # Resuming an execution already marked RUNNING from an earlier crashed/retry run
+                    await session.commit()
+                return snapshot, processor, execution, None
+            except Exception:
+                await session.rollback()
+                raise
 
     async def _create_pending_execution(
         self,
@@ -612,6 +870,9 @@ class ProcessingOrchestrator:
         execution_id: uuid.UUID,
         result: ProcessingResult,
         corr_id: str,
+        on_before_commit: (
+            Callable[[AsyncSession, DocumentProcessing], Awaitable[None]] | None
+        ) = None,
     ) -> DocumentProcessing:
         async with self._session_factory() as session:
             try:
@@ -640,11 +901,17 @@ class ProcessingOrchestrator:
                     execution_id,
                     result=result,
                 )
+                if on_before_commit is not None:
+                    await on_before_commit(session, completed)
                 await session.commit()
                 return completed
             except (DocumentNotFoundError, DocumentPendingDeletionError):
                 raise
-            except (ProcessingTerminalStateError, ProcessingValidationError):
+            except (
+                ProcessingTerminalStateError,
+                ProcessingValidationError,
+                ProcessingOrchestrationError,
+            ):
                 await session.rollback()
                 raise
             except Exception as exc:

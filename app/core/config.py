@@ -244,6 +244,80 @@ class Settings(BaseSettings):
         description="Maximum concurrent in-process processing orchestration workflows",
     )
 
+    # Durable Queue & Worker Runtime Configuration (Phase 5.1)
+    WORKER_CONCURRENCY: int = Field(
+        default=2,
+        ge=1,
+        le=64,
+        description="Maximum concurrent claimed jobs executed per worker process",
+    )
+    WORKER_POLL_INTERVAL_SECONDS: float = Field(
+        default=1.0,
+        ge=0.05,
+        le=60.0,
+        description="Polling interval in seconds when the queue has no ready jobs",
+    )
+    WORKER_MAX_JOBS_PER_POLL: int = Field(
+        default=2,
+        ge=1,
+        le=64,
+        description="Maximum jobs a worker may claim in a single poll transaction",
+    )
+    WORKER_LEASE_DURATION_SECONDS: float = Field(
+        default=90.0,
+        ge=5.0,
+        le=3600.0,
+        description="Duration in seconds of a claimed job lease before becoming stale",
+    )
+    WORKER_HEARTBEAT_INTERVAL_SECONDS: float = Field(
+        default=20.0,
+        ge=1.0,
+        le=600.0,
+        description="Interval in seconds at which active workers renew job leases",
+    )
+    WORKER_MAX_ATTEMPTS: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description="Default maximum delivery/execution attempts before dead-lettering",
+    )
+    WORKER_RETRY_BACKOFF_BASE_SECONDS: float = Field(
+        default=2.0,
+        ge=0.1,
+        le=300.0,
+        description="Base delay in seconds for exponential retry backoff",
+    )
+    WORKER_RETRY_BACKOFF_MAX_SECONDS: float = Field(
+        default=300.0,
+        ge=1.0,
+        le=86400.0,
+        description="Maximum delay ceiling in seconds for exponential retry backoff",
+    )
+    WORKER_RETRY_JITTER_RATIO: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=0.5,
+        description="Relative jitter ratio applied to computed retry backoff delays",
+    )
+    WORKER_STALE_RECOVERY_INTERVAL_SECONDS: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=600.0,
+        description="Interval in seconds between stale-lease recovery sweeps",
+    )
+    WORKER_STALE_RECOVERY_BATCH_SIZE: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="Maximum expired leases reclaimed per stale-lease recovery sweep",
+    )
+    WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS: float = Field(
+        default=30.0,
+        ge=0.0,
+        le=3600.0,
+        description="Graceful drain timeout in seconds before aborting unfinished worker jobs",
+    )
+
     def __init__(self, _env_file: str | None = ".env", **values: Any) -> None:
         """Initialize settings with optional env_file override."""
         super().__init__(_env_file=_env_file, **values)
@@ -291,6 +365,20 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "SMTP_USERNAME and SMTP_PASSWORD must both be provided if either is configured."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_worker_configuration(self) -> "Settings":
+        """Validate consistency across worker lease, heartbeat, and retry settings."""
+        if self.WORKER_HEARTBEAT_INTERVAL_SECONDS >= (self.WORKER_LEASE_DURATION_SECONDS / 2.0):
+            raise ValueError(
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS must be strictly less than half of "
+                "WORKER_LEASE_DURATION_SECONDS so leases can renew reliably before expiry."
+            )
+        if self.WORKER_RETRY_BACKOFF_MAX_SECONDS < self.WORKER_RETRY_BACKOFF_BASE_SECONDS:
+            raise ValueError(
+                "WORKER_RETRY_BACKOFF_MAX_SECONDS must be >= WORKER_RETRY_BACKOFF_BASE_SECONDS."
             )
         return self
 

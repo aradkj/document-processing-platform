@@ -53,6 +53,43 @@ services:
       retries: 3
       start_period: 5s
 
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: docplatform_worker
+    restart: unless-stopped
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "app.workers"]
+    environment:
+      APP_NAME: ${APP_NAME:-Document Processing Platform}
+      APP_ENV: ${APP_ENV:-development}
+      DEBUG: ${DEBUG:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-docplatform}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      STORAGE_LOCAL_ROOT: ${STORAGE_LOCAL_ROOT:-/app/storage_data}
+      STORAGE_CHUNK_SIZE: ${STORAGE_CHUNK_SIZE:-1048576}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-1.0}
+      WORKER_MAX_JOBS_PER_POLL: ${WORKER_MAX_JOBS_PER_POLL:-2}
+      WORKER_LEASE_DURATION_SECONDS: ${WORKER_LEASE_DURATION_SECONDS:-90.0}
+      WORKER_HEARTBEAT_INTERVAL_SECONDS: ${WORKER_HEARTBEAT_INTERVAL_SECONDS:-20.0}
+      WORKER_MAX_ATTEMPTS: ${WORKER_MAX_ATTEMPTS:-3}
+      WORKER_RETRY_BACKOFF_BASE_SECONDS: ${WORKER_RETRY_BACKOFF_BASE_SECONDS:-2.0}
+      WORKER_RETRY_BACKOFF_MAX_SECONDS: ${WORKER_RETRY_BACKOFF_MAX_SECONDS:-300.0}
+      WORKER_STALE_RECOVERY_INTERVAL_SECONDS: ${WORKER_STALE_RECOVERY_INTERVAL_SECONDS:-15.0}
+      WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS: ${WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS:-30.0}
+    volumes:
+      - storage_data:/app/storage_data
+
   mailpit:
     image: axllent/mailpit:latest
     container_name: docplatform_mailpit

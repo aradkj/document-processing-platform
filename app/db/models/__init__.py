@@ -8,6 +8,7 @@ from app.db.models.document_processing import (
 from app.db.models.email_verification_token import EmailVerificationToken
 from app.db.models.password_reset_token import PasswordResetToken
 from app.db.models.permission import Permission
+from app.db.models.processing_job import ProcessingJob, ProcessingJobStatus
 from app.db.models.refresh_token import RefreshToken
 from app.db.models.role import Role
 from app.db.models.role_permission import RolePermission
@@ -20,6 +21,8 @@ __all__ = [
     "EmailVerificationToken",
     "PasswordResetToken",
     "Permission",
+    "ProcessingJob",
+    "ProcessingJobStatus",
     "ProcessingLifecycleStatus",
     "RefreshToken",
     "Role",
