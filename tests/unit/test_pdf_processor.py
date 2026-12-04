@@ -1832,9 +1832,11 @@ async def test_pdf_processor_executor_shutdown_while_jobs_queued() -> None:
             ):
                 task2 = asyncio.create_task(proc.process(ctx2))
                 await job2_queued_event.wait()
-                # Yield until acquire_slot increments _queued_count
-                while proc.limiter.queued_count == 0:
-                    await asyncio.sleep(0)
+                # Yield cleanly with bounded deadline until acquire_slot increments _queued_count
+                for _ in range(1000):
+                    if proc.limiter.queued_count > 0:
+                        break
+                    await asyncio.sleep(0.001)
 
             assert proc.limiter.queued_count == 1
             temp_path_2 = created_temp_files[1]
@@ -1869,8 +1871,10 @@ async def test_pdf_processor_executor_shutdown_while_jobs_queued() -> None:
             res1 = await task1
             assert res1.status == ProcessingStatus.SUCCESS
             assert await asyncio.to_thread(worker1_finished.wait, 5.0)
-            while proc.limiter.available_slots < 1:
-                await asyncio.sleep(0)
+            for _ in range(1000):
+                if proc.limiter.available_slots >= 1:
+                    break
+                await asyncio.sleep(0.001)
 
             assert os.path.exists(temp_path_1) is False
             assert reader1.closed is True
@@ -1965,9 +1969,11 @@ async def test_pdf_processor_executor_shutdown_cancels_submitted_future_callback
             assert os.path.exists(queued_temp_path) is False
             assert reader_queued.closed is True
 
-            # Allow scheduled loop.call_soon_threadsafe(sem.release) to execute
-            while limiter.available_slots < 1:
-                await asyncio.sleep(0)
+            # Allow scheduled loop.call_soon_threadsafe(sem.release) to execute within bounded wait
+            for _ in range(1000):
+                if limiter.available_slots >= 1:
+                    break
+                await asyncio.sleep(0.001)
 
             assert limiter.available_slots == 1
             assert limiter.queued_count == 0

@@ -497,8 +497,11 @@ async def test_api_db_failure_rollback_and_lifespan_shutdown_during_db_persisten
 
                     # Begin FastAPI lifespan shutdown while completion commit is blocked
                     exit_task = asyncio.create_task(cm.__aexit__(None, None, None))
-                    while not rt.is_shutdown:
-                        await asyncio.sleep(0)
+                    for _ in range(1000):
+                        if rt.is_shutdown:
+                            break
+                        await asyncio.sleep(0.001)
+                    assert rt.is_shutdown is True
 
                     # New processing request during shutdown rejects immediately with 503
                     r_sd = await client.post(

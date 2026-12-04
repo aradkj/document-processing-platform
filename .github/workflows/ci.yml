@@ -13,6 +13,7 @@ jobs:
   lint-and-typecheck:
     name: Code Quality (Ruff & Mypy)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,6 +41,7 @@ jobs:
   test:
     name: Tests & Migrations
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine
@@ -84,6 +86,7 @@ jobs:
   docker-build:
     name: Docker Image Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [lint-and-typecheck, test]
     steps:
       - name: Checkout repository

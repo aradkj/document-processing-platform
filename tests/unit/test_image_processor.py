@@ -846,8 +846,10 @@ async def test_image_processor_cancellation_while_queued_and_running() -> None:
 
             # Queue Job 2
             t2 = asyncio.create_task(proc.process(ctx2))
-            while proc.limiter.queued_count == 0:
-                await asyncio.sleep(0)
+            for _ in range(1000):
+                if proc.limiter.queued_count > 0:
+                    break
+                await asyncio.sleep(0.001)
             assert proc.limiter.queued_count == 1
             p2 = created_paths[1]
 
@@ -876,8 +878,10 @@ async def test_image_processor_cancellation_while_queued_and_running() -> None:
 
             worker1_gate.set()
             await asyncio.to_thread(worker1_finished.wait, 5.0)
-            while proc.limiter.available_slots < 1:
-                await asyncio.sleep(0)
+            for _ in range(1000):
+                if proc.limiter.available_slots >= 1:
+                    break
+                await asyncio.sleep(0.001)
 
             assert os.path.exists(p1) is False
             assert proc.limiter.available_slots == 1
@@ -944,8 +948,10 @@ async def test_image_processor_executor_shutdown_cleans_queued_and_submitted_fut
             # Second caller sits in acquire_slot() queue
             ctx_wait, reader_wait = create_image_context(img_bytes)
             task_wait = asyncio.create_task(proc.process(ctx_wait))
-            while limiter.queued_count == 0:
-                await asyncio.sleep(0)
+            for _ in range(1000):
+                if limiter.queued_count > 0:
+                    break
+                await asyncio.sleep(0.001)
 
             assert len(created_paths) == 2
             limiter.shutdown(wait=False, cancel_futures=True)
@@ -955,8 +961,10 @@ async def test_image_processor_executor_shutdown_cleans_queued_and_submitted_fut
             with pytest.raises(ProcessorExecutionError, match="shut down"):
                 await task_wait
 
-            while limiter.available_slots < 1:
-                await asyncio.sleep(0)
+            for _ in range(1000):
+                if limiter.available_slots >= 1:
+                    break
+                await asyncio.sleep(0.001)
 
             assert submitted_futures[0].cancelled() is True
             assert parsed.is_set() is False

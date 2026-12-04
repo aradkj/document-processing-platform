@@ -789,11 +789,11 @@ async def test_api_di_uses_app_lifespan_runtime_and_handles_disconnect_cancellat
                 req_task = asyncio.create_task(
                     client.post(f"/api/v1/documents/{doc.id}/processing")
                 )
-                await entered_orchestrator.wait()
+                await asyncio.wait_for(entered_orchestrator.wait(), timeout=5.0)
                 assert seen_runtimes == [rt]
                 req_task.cancel()
                 with pytest.raises(asyncio.CancelledError):
-                    await req_task
+                    await asyncio.wait_for(req_task, timeout=5.0)
                 # Slot cleanly released upon request cancellation
                 assert rt.active_orchestrations == 0
 

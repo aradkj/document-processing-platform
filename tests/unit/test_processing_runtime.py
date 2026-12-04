@@ -190,8 +190,11 @@ async def test_runtime_capacity_exhaustion_and_shutdown_rejection() -> None:
     shutdown_task = asyncio.create_task(
         rt.shutdown(wait=True, cancel_futures=True, drain_timeout=2.0)
     )
-    while not rt.is_shutdown:
-        await asyncio.sleep(0)
+    for _ in range(1000):
+        if rt.is_shutdown:
+            break
+        await asyncio.sleep(0.001)
+    assert rt.is_shutdown is True
 
     # New work after shutdown begins is rejected immediately
     with pytest.raises(OrchestrationShutdownError, match="shutting down"):
@@ -320,8 +323,11 @@ async def test_shutdown_waits_for_active_db_persistence_and_preserves_order(
 
         # Trigger FastAPI lifespan exit (which calls runtime.shutdown -> storage.close -> engine)
         exit_task = asyncio.create_task(lifespan_cm.__aexit__(None, None, None))
-        while not rt.is_shutdown:
-            await asyncio.sleep(0)
+        for _ in range(1000):
+            if rt.is_shutdown:
+                break
+            await asyncio.sleep(0.001)
+        assert rt.is_shutdown is True
 
         # Give exit_task a chance to settle onto graceful drain wait
         await asyncio.sleep(0.02)
@@ -385,16 +391,20 @@ async def test_shutdown_while_parser_thread_executing_and_waiting_for_capacity()
 
     t2 = asyncio.create_task(wf2_queued())
     await queued_entered.wait()
-    while rt.limiter.queued_count < 1:
-        await asyncio.sleep(0)
+    for _ in range(1000):
+        if rt.limiter.queued_count >= 1:
+            break
+        await asyncio.sleep(0.001)
 
     # Initiate shutdown with short drain_timeout -> Stage 2 aborts queue & cancels wf1/wf2
     sd_task = asyncio.create_task(
         rt.shutdown(wait=True, cancel_futures=True, drain_timeout=0.02, cancel_grace_timeout=5.0)
     )
     # Wait deterministically until Stage 2 triggers abort_waiting()
-    while not rt.limiter.is_shutdown:
-        await asyncio.sleep(0)
+    for _ in range(1000):
+        if rt.limiter.is_shutdown:
+            break
+        await asyncio.sleep(0.001)
 
     # Queued wf2 unblocks immediately without ever executing its worker, while worker 1 runs
     r2 = (await asyncio.gather(t2, return_exceptions=True))[0]
@@ -577,8 +587,11 @@ async def test_cancellation_of_shutdown_preserves_state_and_allows_retry() -> No
     await entered.wait()
 
     sd_task = asyncio.create_task(rt.shutdown(drain_timeout=5.0))
-    while not rt.is_shutdown:
-        await asyncio.sleep(0)
+    for _ in range(1000):
+        if rt.is_shutdown:
+            break
+        await asyncio.sleep(0.001)
+    assert rt.is_shutdown is True
 
     sd_task.cancel()
     with pytest.raises(asyncio.CancelledError):
