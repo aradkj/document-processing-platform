@@ -67,7 +67,7 @@ Reproduced the exact CI `Tests & Migrations` environment (`python:3.12-slim`, fr
   - In `opentelemetry-api==1.46.0`, `opentelemetry.logs` re-exports `ProxyLoggerProvider` with `_obj.__module__ = "opentelemetry.logs"` (moved from `opentelemetry._logs._internal`). Thus `_unconfigured(_logs.get_logger_provider())` returns `False`.
   - Consequently `fastapi.telemetry._asgi.NativeTelemetry.__call__` sets `logging = True` and invokes:
     ```python
-    logger=_logs.get_logger(
+    _logs.get_logger(
         "fastapi",
         __version__,
         config["logger_provider"],
@@ -103,13 +103,16 @@ Running the isolated failing tests in the unpatched `fastapi==0.165.1` + `opente
 1. **`app/main.py` (`create_application`):**
    Explicitly disabled FastAPI's implicit native OpenTelemetry middleware:
    ```python
-   telemetry={
-       "tracing": False,
-       "metrics": False,
-       "logs": False,
-       "operation_spans": False,
-       "auto_configure": False,
-   },
+   app = FastAPI(
+       ...,
+       telemetry={
+           "tracing": False,
+           "metrics": False,
+           "logs": False,
+           "operation_spans": False,
+           "auto_configure": False,
+       },
+   )
    ```
    - This service uses standard library structured JSON logging (`app/core/logging.py`) and does not configure OpenTelemetry SDK exporters.
    - Disabling native telemetry keeps `app._native_telemetry.enabled() == False`, ensuring `FastAPI.__call__` routes directly through `super().__call__` without calling `opentelemetry._logs.get_logger(...)` regardless of `opentelemetry-api` version (`1.45.x`, `1.46.0`, or newer), without introducing fragile upper-version pins on transitive dependencies in `pyproject.toml`.
