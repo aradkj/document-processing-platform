@@ -26,6 +26,7 @@ from app.schemas.processing import (
     ProcessingExecutionResponse,
     ProcessingPageResultResponse,
     ProcessingResultResponse,
+    ProcessingTriggerRequest,
 )
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "ProcessingExecutionResponse",
     "ProcessingPageResultResponse",
     "ProcessingResultResponse",
+    "ProcessingTriggerRequest",
     "RefreshTokenRequest",
     "ResendVerificationResponse",
     "TokenResponse",

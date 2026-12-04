@@ -54,7 +54,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _PATH_LEAK_RE = re.compile(
-    r"(?:[a-zA-Z]:[\\/][^\s'\"]+|/(?:var|tmp|etc|usr|opt|storage|home|root|app|docker)[^\s'\"]*)",
+    r"(?:"
+    r"[a-zA-Z]:[\\/][^\s'\"]+"
+    r"|(?:\\\\|//)[a-zA-Z0-9._-]+[\\/][^\s'\"]+"
+    r"|/(?:var|tmp|etc|usr|opt|storage|home|root|app|docker|srv|mnt|data)[^\s'\"]*"
+    r")",
+    re.IGNORECASE,
+)
+
+_SECRET_OR_DSN_LEAK_RE = re.compile(
+    r"(?:"
+    r"(?:postgresql(?:\+asyncpg)?|postgres|mysql|redis|amqp|mongodb)://[^\s'\"]+"
+    r"|Bearer\s+[A-Za-z0-9._-]{12,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")",
     re.IGNORECASE,
 )
 
@@ -170,6 +183,24 @@ def map_exception_to_error_details(exc: BaseException) -> tuple[str, str]:
     return "INTERNAL_PROCESSING_ERROR", "Unexpected internal error during document processing."
 
 
+def _iter_string_values(obj: Any) -> list[str]:
+    """Collect nested scalar strings without JSON-escaping distortion."""
+    collected: list[str] = []
+    stack: list[Any] = [obj]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, str):
+            collected.append(curr)
+        elif isinstance(curr, dict):
+            for k, v in curr.items():
+                if isinstance(k, str):
+                    collected.append(k)
+                stack.append(v)
+        elif isinstance(curr, (list, tuple)):
+            stack.extend(curr)
+    return collected
+
+
 def _validate_no_internal_leaks(
     payload_dict: dict[str, Any],
     *,
@@ -178,21 +209,42 @@ def _validate_no_internal_leaks(
 ) -> None:
     """Verify non-document metadata/warnings/errors do not disclose internal paths or secrets."""
     temp_root = tempfile.gettempdir().replace("\\", "/")
+    raw_pages = payload_dict.get("pages")
+    page_metadata_list = (
+        [
+            page.get("metadata", {})
+            for page in raw_pages
+            if isinstance(page, dict) and page.get("metadata")
+        ]
+        if isinstance(raw_pages, list)
+        else []
+    )
     fields_to_scan = {
         "warnings": payload_dict.get("warnings", []),
         "metadata": payload_dict.get("metadata", {}),
+        "pages_metadata": page_metadata_list,
         "statistics": payload_dict.get("statistics", {}),
         "error_message": payload_dict.get("error_message"),
+        "error_code": payload_dict.get("error_code"),
     }
-    encoded = json.dumps(fields_to_scan, sort_keys=True)
-    if temp_root and temp_root != "/" and temp_root.lower() in encoded.replace("\\", "/").lower():
-        raise ResultValidationError(
-            "Processing result disclosed internal temporary directory path."
-        )
-    if storage_key and storage_key != sha256 and storage_key.lower() in encoded.lower():
-        raise ResultValidationError("Processing result disclosed internal storage key.")
-    if _PATH_LEAK_RE.search(encoded):
-        raise ResultValidationError("Processing result disclosed internal filesystem path.")
+
+    candidates = _iter_string_values(fields_to_scan)
+    candidates.append(json.dumps(fields_to_scan, sort_keys=True, ensure_ascii=False))
+
+    for text in candidates:
+        normalized_slashes = text.replace("\\/", "/").replace("\\", "/")
+        if temp_root and temp_root != "/" and temp_root.lower() in normalized_slashes.lower():
+            raise ResultValidationError(
+                "Processing result disclosed internal temporary directory path."
+            )
+        if storage_key and storage_key != sha256 and storage_key.lower() in text.lower():
+            raise ResultValidationError("Processing result disclosed internal storage key.")
+        if _PATH_LEAK_RE.search(text) or _PATH_LEAK_RE.search(normalized_slashes):
+            raise ResultValidationError("Processing result disclosed internal filesystem path.")
+        if _SECRET_OR_DSN_LEAK_RE.search(text):
+            raise ResultValidationError(
+                "Processing result disclosed internal credentials or connection URI."
+            )
 
 
 class ProcessingOrchestrator:
@@ -542,6 +594,11 @@ class ProcessingOrchestrator:
                 f"Failed to serialize processing result: {_sanitize_message(str(exc))}"
             ) from exc
 
+        if b"\\u0000" in encoded or b"\x00" in encoded:
+            raise ResultValidationError(
+                "Processing result contains unsupported NUL control characters."
+            )
+
         if len(encoded) > limits.max_result_size_bytes:
             raise ProcessingResourceLimitExceededError(
                 f"Serialized processing result size ({len(encoded)} bytes) exceeds "
@@ -684,40 +741,47 @@ class ProcessingOrchestrator:
         """Persist failure in an isolated short transaction without masking original errors."""
         try:
             async with self._session_factory() as session:
-                doc_res = await session.execute(
-                    select(Document).where(Document.id == document_id).with_for_update()
-                )
-                doc = doc_res.scalar_one_or_none()
-                if doc is None:
-                    return
+                try:
+                    doc_res = await session.execute(
+                        select(Document).where(Document.id == document_id).with_for_update()
+                    )
+                    doc = doc_res.scalar_one_or_none()
+                    if doc is None:
+                        return
 
-                exec_res = await session.execute(
-                    select(DocumentProcessing)
-                    .where(DocumentProcessing.id == execution_id)
-                    .with_for_update()
-                )
-                execution = exec_res.scalar_one_or_none()
-                if execution is None:
-                    return
+                    exec_res = await session.execute(
+                        select(DocumentProcessing)
+                        .where(DocumentProcessing.id == execution_id)
+                        .with_for_update()
+                    )
+                    execution = exec_res.scalar_one_or_none()
+                    if execution is None:
+                        return
 
-                current = ProcessingLifecycleStatus(execution.status)
-                if current in (
-                    ProcessingLifecycleStatus.SUCCEEDED,
-                    ProcessingLifecycleStatus.FAILED,
-                    ProcessingLifecycleStatus.CANCELLED,
-                ):
-                    return
+                    current = ProcessingLifecycleStatus(execution.status)
+                    if current in (
+                        ProcessingLifecycleStatus.SUCCEEDED,
+                        ProcessingLifecycleStatus.FAILED,
+                        ProcessingLifecycleStatus.CANCELLED,
+                    ):
+                        return
 
-                if current == ProcessingLifecycleStatus.PENDING:
-                    await self._lifecycle.start_execution(session, execution_id)
+                    if current == ProcessingLifecycleStatus.PENDING:
+                        await self._lifecycle.start_execution(session, execution_id)
 
-                await self._lifecycle.fail_execution(
-                    session,
-                    execution_id,
-                    error_code=error_code,
-                    error_message=error_message,
-                )
-                await session.commit()
+                    await self._lifecycle.fail_execution(
+                        session,
+                        execution_id,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
+                    await session.commit()
+                except Exception:
+                    try:
+                        await session.rollback()
+                    except Exception:
+                        pass
+                    raise
         except Exception as persist_exc:
             logger.error(
                 "Failed to persist failure state for execution %s (corr=%s, code=%s): %s",
@@ -771,35 +835,42 @@ class ProcessingOrchestrator:
         """Persist cancelled status in a dedicated short session without blocking callers."""
         try:
             async with self._session_factory() as session:
-                doc_res = await session.execute(
-                    select(Document).where(Document.id == document_id).with_for_update()
-                )
-                if doc_res.scalar_one_or_none() is None:
-                    return
+                try:
+                    doc_res = await session.execute(
+                        select(Document).where(Document.id == document_id).with_for_update()
+                    )
+                    if doc_res.scalar_one_or_none() is None:
+                        return
 
-                exec_res = await session.execute(
-                    select(DocumentProcessing)
-                    .where(DocumentProcessing.id == execution_id)
-                    .with_for_update()
-                )
-                execution = exec_res.scalar_one_or_none()
-                if execution is None:
-                    return
+                    exec_res = await session.execute(
+                        select(DocumentProcessing)
+                        .where(DocumentProcessing.id == execution_id)
+                        .with_for_update()
+                    )
+                    execution = exec_res.scalar_one_or_none()
+                    if execution is None:
+                        return
 
-                current = ProcessingLifecycleStatus(execution.status)
-                if current in (
-                    ProcessingLifecycleStatus.SUCCEEDED,
-                    ProcessingLifecycleStatus.FAILED,
-                    ProcessingLifecycleStatus.CANCELLED,
-                ):
-                    return
+                    current = ProcessingLifecycleStatus(execution.status)
+                    if current in (
+                        ProcessingLifecycleStatus.SUCCEEDED,
+                        ProcessingLifecycleStatus.FAILED,
+                        ProcessingLifecycleStatus.CANCELLED,
+                    ):
+                        return
 
-                await self._lifecycle.cancel_execution(
-                    session,
-                    execution_id,
-                    reason="Processing execution was cancelled.",
-                )
-                await session.commit()
+                    await self._lifecycle.cancel_execution(
+                        session,
+                        execution_id,
+                        reason="Processing execution was cancelled.",
+                    )
+                    await session.commit()
+                except Exception:
+                    try:
+                        await session.rollback()
+                    except Exception:
+                        pass
+                    raise
         except Exception as cancel_exc:
             logger.error(
                 "Failed to persist cancellation state for execution %s (corr=%s): %s",

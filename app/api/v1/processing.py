@@ -7,7 +7,7 @@ import secrets
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Response, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +35,7 @@ from app.schemas.processing import (
     ProcessingErrorResponse,
     ProcessingExecutionResponse,
     ProcessingResultResponse,
+    ProcessingTriggerRequest,
 )
 from app.services.document import get_document_by_id
 from app.services.processing_lifecycle import (
@@ -386,6 +387,15 @@ async def start_document_processing_endpoint(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     orchestrator: Annotated[ProcessingOrchestrator, Depends(get_processing_orchestrator)],
+    _payload: Annotated[
+        ProcessingTriggerRequest | None,
+        Body(
+            description=(
+                "Optional empty JSON payload; arbitrary processor names, file paths, "
+                "or storage parameters are strictly rejected (422)."
+            )
+        ),
+    ] = None,
 ) -> ProcessingExecutionResponse:
     """Authenticate caller, verify ownership, and run synchronous ProcessingOrchestrator."""
     correlation_id = secrets.token_hex(16)

@@ -10,6 +10,7 @@ import secrets
 import threading
 import uuid
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -25,7 +26,7 @@ from sqlalchemy.exc import OperationalError
 from app.core.config import clear_settings_cache
 from app.core.security import create_access_token
 from app.db.models.document import Document
-from app.db.models.document_processing import DocumentProcessing
+from app.db.models.document_processing import DocumentProcessing, ProcessingLifecycleStatus
 from app.db.models.user import User
 from app.db.session import close_engine, get_session_factory
 from app.main import create_application, lifespan
@@ -519,3 +520,344 @@ async def test_api_db_failure_rollback_and_lifespan_shutdown_during_db_persisten
             raise
     finally:
         await _cleanup_users(user)
+
+
+@pytest.mark.asyncio
+async def test_api_nul_pdf_sanitized_revoked_jwt_corrupt_jsonb_and_disconnect_db(
+    api_storage_dir: LocalStorage,
+) -> None:
+    """Verify PG JSONB NUL defense, auth_version revocation, corrupt result 500, and cancel."""
+    if not await is_postgres_available():
+        pytest.skip("PostgreSQL is not reachable.")
+
+    user, token = await _seed_user_and_token("proc_adv_db")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Valid PDF with NUL byte + Windows path in /Creator metadata + embedded text
+    buf = io.BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    writer.add_metadata(
+        {
+            "/Title": "Tax\x00Summary",
+            "/Creator": r"C:\Users\bob\tool\export.exe",
+        }
+    )
+    writer.write(buf)
+    pdf_nul_bytes = buf.getvalue()
+
+    doc_nul = await _seed_stored_document(
+        owner=user,
+        storage=api_storage_dir,
+        data=pdf_nul_bytes,
+        content_type=DocumentFormat.PDF.value,
+        filename="nul_meta.pdf",
+    )
+    doc_cancel = await _seed_stored_document(
+        owner=user,
+        storage=api_storage_dir,
+        data=make_test_pdf(["Disconnect Cancel Page"]),
+        content_type=DocumentFormat.PDF.value,
+        filename="cancel_worker.pdf",
+    )
+
+    test_app = create_application()
+    try:
+        async with lifespan(test_app):
+            async with AsyncClient(
+                transport=ASGITransport(app=test_app), base_url="http://test"
+            ) as client:
+                # 1. PDF with NUL bytes & /Creator desktop path succeeds in PG JSONB
+                r_nul = await client.post(
+                    f"/api/v1/documents/{doc_nul.id}/processing",
+                    headers=headers,
+                )
+                assert r_nul.status_code == status.HTTP_200_OK
+                ex_nul_id = r_nul.json()["id"]
+
+                r_nul_res = await client.get(
+                    f"/api/v1/documents/{doc_nul.id}/processing/{ex_nul_id}/result",
+                    headers=headers,
+                )
+                assert r_nul_res.status_code == status.HTTP_200_OK
+                assert "\x00" not in r_nul_res.text
+                assert "C:\\Users\\bob" not in r_nul_res.text
+
+                # 2. Unexpected body fields rejected (422), empty {} accepted (200)
+                r_bad_body = await client.post(
+                    f"/api/v1/documents/{doc_nul.id}/processing",
+                    headers=headers,
+                    json={"processor_name": "evil"},
+                )
+                assert r_bad_body.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+                r_empty_obj = await client.post(
+                    f"/api/v1/documents/{doc_nul.id}/processing",
+                    headers=headers,
+                    json={},
+                )
+                assert r_empty_obj.status_code == status.HTTP_200_OK
+
+                # 3. Corrupted persisted JSONB in PG rejected cleanly (500 RESULT_VALIDATION_FAILED)
+                now = datetime.now(UTC)
+                corrupt_id = uuid.uuid4()
+                async with get_session_factory()() as s:
+                    s.add(
+                        DocumentProcessing(
+                            id=corrupt_id,
+                            document_id=doc_nul.id,
+                            processor_name="pdf_processor",
+                            processor_version="1.0.0",
+                            status=ProcessingLifecycleStatus.SUCCEEDED.value,
+                            input_sha256=doc_nul.sha256,
+                            result_schema_version="1.0.0",
+                            result={"corrupt_key": True},
+                            created_at=now,
+                            started_at=now,
+                            finished_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await s.commit()
+
+                r_corrupt = await client.get(
+                    f"/api/v1/documents/{doc_nul.id}/processing/{corrupt_id}/result",
+                    headers=headers,
+                )
+                assert r_corrupt.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+                assert r_corrupt.json()["detail"]["code"] == "RESULT_VALIDATION_FAILED"
+
+                # 4. Request cancellation while PDF worker thread runs -> PG row ends cancelled
+                rt: ProcessingRuntime = test_app.state.processing_runtime
+                pdf_proc = rt.registry.get_processor_for_format(DocumentFormat.PDF.value)
+                assert isinstance(pdf_proc, PDFProcessor)
+                worker_entered = threading.Event()
+                worker_release = threading.Event()
+                worker_done = threading.Event()
+
+                def _start_hook(_p: object) -> None:
+                    worker_entered.set()
+                    worker_release.wait(timeout=5.0)
+
+                def _finish_hook() -> None:
+                    worker_done.set()
+
+                pdf_proc._parse_start_hook = _start_hook
+                pdf_proc._parse_finish_hook = _finish_hook
+                try:
+                    t_req = asyncio.create_task(
+                        client.post(
+                            f"/api/v1/documents/{doc_cancel.id}/processing", headers=headers
+                        )
+                    )
+                    assert await asyncio.to_thread(worker_entered.wait, 5.0)
+                    assert rt.limiter.available_slots < rt.limiter.max_active
+
+                    t_req.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await t_req
+
+                    # PG row recorded CANCELLED, yet active thread retains slot until completion
+                    r_hist = await client.get(
+                        f"/api/v1/documents/{doc_cancel.id}/processing", headers=headers
+                    )
+                    assert r_hist.status_code == status.HTTP_200_OK
+                    assert r_hist.json()["items"][0]["status"] == "cancelled"
+                    assert rt.limiter.available_slots < rt.limiter.max_active
+
+                    worker_release.set()
+                    assert await asyncio.to_thread(worker_done.wait, 5.0)
+                    for _ in range(50):
+                        if rt.limiter.available_slots == rt.limiter.max_active:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert rt.limiter.available_slots == rt.limiter.max_active
+                    assert rt.active_orchestrations == 0
+                finally:
+                    worker_release.set()
+                    pdf_proc._parse_start_hook = None
+                    pdf_proc._parse_finish_hook = None
+
+                # 5. Revoking auth_version invalidates JWT immediately across all endpoints
+                async with get_session_factory()() as s:
+                    u_row = await s.get(User, user.id)
+                    assert u_row is not None
+                    u_row.auth_version += 1
+                    await s.commit()
+
+                for method, path in [
+                    ("POST", f"/api/v1/documents/{doc_nul.id}/processing"),
+                    ("GET", f"/api/v1/documents/{doc_nul.id}/processing"),
+                    ("GET", f"/api/v1/documents/{doc_nul.id}/processing/{ex_nul_id}"),
+                    ("GET", f"/api/v1/documents/{doc_nul.id}/processing/{ex_nul_id}/result"),
+                ]:
+                    r_revoked = await client.request(method, path, headers=headers)
+                    assert r_revoked.status_code == status.HTTP_401_UNAUTHORIZED
+    finally:
+        await _cleanup_users(user)
+
+
+@pytest.mark.asyncio
+async def test_api_concurrency_saturation_429_and_bounded_slots_db(
+    api_storage_dir: LocalStorage,
+) -> None:
+    """Verify burst exceeding max_concurrent_orchestrations returns 429 + recovers cleanly."""
+    if not await is_postgres_available():
+        pytest.skip("PostgreSQL is not reachable.")
+
+    user, token = await _seed_user_and_token("proc_sat_db")
+    headers = {"Authorization": f"Bearer {token}"}
+    doc = await _seed_stored_document(
+        owner=user,
+        storage=api_storage_dir,
+        data=make_test_pdf(["Saturation Bound Page"]),
+        content_type=DocumentFormat.PDF.value,
+        filename="saturation.pdf",
+    )
+
+    test_app = create_application()
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    try:
+        with patch.dict(
+            os.environ,
+            {
+                "PROCESSING_MAX_ACTIVE_PARSERS": "1",
+                "PROCESSING_MAX_QUEUED_PARSERS": "0",
+                "PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS": "2",
+            },
+            clear=False,
+        ):
+            clear_settings_cache()
+            async with lifespan(test_app):
+                rt: ProcessingRuntime = test_app.state.processing_runtime
+                pdf_proc = rt.registry.get_processor_for_format(DocumentFormat.PDF.value)
+                assert isinstance(pdf_proc, PDFProcessor)
+
+                def _block_first(_p: object) -> None:
+                    if not worker_started.is_set():
+                        worker_started.set()
+                        worker_release.wait(timeout=5.0)
+
+                pdf_proc._parse_start_hook = _block_first
+                try:
+                    async with AsyncClient(
+                        transport=ASGITransport(app=test_app), base_url="http://test"
+                    ) as client:
+                        t_busy = asyncio.create_task(
+                            client.post(f"/api/v1/documents/{doc.id}/processing", headers=headers)
+                        )
+                        assert await asyncio.to_thread(worker_started.wait, 5.0)
+
+                        # Active parser=1 & max_queued=0 -> immediate 429 Retry-After: 5
+                        r_429 = await client.post(
+                            f"/api/v1/documents/{doc.id}/processing", headers=headers
+                        )
+                        assert r_429.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+                        assert r_429.headers.get("Retry-After") == "5"
+
+                        worker_release.set()
+                        r_ok = await t_busy
+                        assert r_ok.status_code == status.HTTP_200_OK
+                        assert rt.active_orchestrations == 0
+                        assert rt.limiter.available_slots == 1
+
+                        # Subsequent request recovers immediately
+                        r_rec = await client.post(
+                            f"/api/v1/documents/{doc.id}/processing", headers=headers
+                        )
+                        assert r_rec.status_code == status.HTTP_200_OK
+                finally:
+                    worker_release.set()
+                    pdf_proc._parse_start_hook = None
+    finally:
+        clear_settings_cache()
+        await _cleanup_users(user)
+
+
+@pytest.mark.asyncio
+async def test_api_result_not_ready_during_active_execution_db(
+    api_storage_dir: LocalStorage,
+) -> None:
+    """Verify GET .../result during RUNNING returns 409 NOT_READY and transitions cleanly to 200."""
+    if not await is_postgres_available():
+        pytest.skip("PostgreSQL is not reachable.")
+
+    user, token = await _seed_user_and_token("proc_inprog_db")
+    other_user, other_token = await _seed_user_and_token("proc_inprog_other")
+    headers = {"Authorization": f"Bearer {token}"}
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+
+    doc = await _seed_stored_document(
+        owner=user,
+        storage=api_storage_dir,
+        data=make_test_pdf(["In Progress Result Check"]),
+        content_type=DocumentFormat.PDF.value,
+        filename="in_progress.pdf",
+    )
+
+    test_app = create_application()
+    worker_entered = threading.Event()
+    worker_release = threading.Event()
+    try:
+        async with lifespan(test_app):
+            rt: ProcessingRuntime = test_app.state.processing_runtime
+            pdf_proc = rt.registry.get_processor_for_format(DocumentFormat.PDF.value)
+            assert isinstance(pdf_proc, PDFProcessor)
+
+            def _pause_worker(_p: object) -> None:
+                worker_entered.set()
+                worker_release.wait(timeout=5.0)
+
+            pdf_proc._parse_start_hook = _pause_worker
+            try:
+                async with AsyncClient(
+                    transport=ASGITransport(app=test_app), base_url="http://test"
+                ) as client:
+                    t_post = asyncio.create_task(
+                        client.post(f"/api/v1/documents/{doc.id}/processing", headers=headers)
+                    )
+                    assert await asyncio.to_thread(worker_entered.wait, 5.0)
+
+                    # Owner lists active RUNNING execution and hits /result -> 409 NOT_READY
+                    r_hist = await client.get(
+                        f"/api/v1/documents/{doc.id}/processing",
+                        headers=headers,
+                    )
+                    assert r_hist.status_code == status.HTTP_200_OK
+                    items = r_hist.json()["items"]
+                    assert len(items) == 1
+                    assert items[0]["status"] == "running"
+                    active_exec_id = items[0]["id"]
+
+                    r_not_ready = await client.get(
+                        f"/api/v1/documents/{doc.id}/processing/{active_exec_id}/result",
+                        headers=headers,
+                    )
+                    assert r_not_ready.status_code == status.HTTP_409_CONFLICT
+                    assert r_not_ready.json()["detail"]["code"] == "PROCESSING_RESULT_NOT_READY"
+
+                    # Foreign user still sees 404 while execution is RUNNING
+                    r_foreign = await client.get(
+                        f"/api/v1/documents/{doc.id}/processing/{active_exec_id}/result",
+                        headers=other_headers,
+                    )
+                    assert r_foreign.status_code == status.HTTP_404_NOT_FOUND
+
+                    # Release worker -> POST returns 200 and /result now returns 200
+                    worker_release.set()
+                    r_done = await t_post
+                    assert r_done.status_code == status.HTTP_200_OK
+                    assert r_done.json()["status"] == "succeeded"
+
+                    r_ready = await client.get(
+                        f"/api/v1/documents/{doc.id}/processing/{active_exec_id}/result",
+                        headers=headers,
+                    )
+                    assert r_ready.status_code == status.HTTP_200_OK
+                    assert "In Progress Result Check" in (r_ready.json()["extracted_text"] or "")
+            finally:
+                worker_release.set()
+                pdf_proc._parse_start_hook = None
+    finally:
+        await _cleanup_users(user, other_user)

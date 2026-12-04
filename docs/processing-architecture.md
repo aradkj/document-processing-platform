@@ -53,7 +53,7 @@ class BaseProcessor(ABC):
 ```
 
 #### Storage and Seekability Notice
-`StoredObjectReader` provides forward-only streaming (`chunks()` / `sync_chunks()`). It is **not seekable**. Future format parsers requiring random file access (such as PyMuPDF or Pillow in Phase 4.3/4.4) must utilize a bounded temporary file adapter or memory buffer up to `context.limits.max_input_size_bytes` rather than assuming random-access streaming from the storage reader.
+`StoredObjectReader` provides forward-only streaming (`chunks()` / `sync_chunks()`). It is **not seekable**. Concrete parsers requiring random file access (`pypdf` for PDFs in Phase 4.3 and `Pillow` for images in Phase 4.4) utilize `_AsyncSpoolingTempFile`, a bounded temporary-file adapter up to `context.limits.max_input_size_bytes` managed inside `app/processing/processors/_runtime.py`.
 
 ### B. Processing Context (`ProcessingContext`)
 An immutable, validated data structure passed to processors:
@@ -195,6 +195,10 @@ Defined in `app/core/config.py` and wrapped in `ProcessingLimits`:
 | `PROCESSING_MAX_PAGES` | `1000` | 1 – 50,000 | Maximum page count allowed in a single document |
 | `PROCESSING_MAX_IMAGE_PIXELS` | 50 MP (`50000000`) | 1,000 – 500 MP | Maximum allowed image dimension pixel count |
 | `PROCESSING_MAX_METADATA_SIZE_BYTES` | 64 KiB (`65536`) | 1 KiB – 1 MiB | Maximum size of extracted metadata payload |
+| `PROCESSING_MAX_RESULT_SIZE_BYTES` | 32 MiB (`33554432`) | 1 KiB – 128 MiB | Maximum serialized JSONB payload size for `ProcessingResult` persistence |
+| `PROCESSING_MAX_ACTIVE_PARSERS` | `4` | 1 – 64 | Maximum concurrent active PDF/image parser worker threads per process |
+| `PROCESSING_MAX_QUEUED_PARSERS` | `16` | 0 – 256 | Maximum queued parser jobs waiting for an active slot (`0` rejects immediately when active slots are busy) |
+| `PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS` | `16` | 1 – 256 | Maximum concurrent in-process processing orchestrations per process |
 
 ### Note on Decoupled Upload vs. Processing Limits
 `MAX_UPLOAD_SIZE_BYTES` and `PROCESSING_MAX_INPUT_SIZE_BYTES` are intentionally decoupled:
@@ -217,11 +221,15 @@ ProcessingError (PROCESSING_ERROR)
 ├── CorruptedDocumentError (CORRUPTED_DOCUMENT)
 ├── EncryptedDocumentError (ENCRYPTED_DOCUMENT)
 ├── ProcessingResourceLimitExceededError (PROCESSING_RESOURCE_LIMIT_EXCEEDED)
-│   └── ProcessorTimeoutError (PROCESSOR_TIMEOUT)
+│   ├── ProcessorTimeoutError (PROCESSOR_TIMEOUT)
+│   ├── OrchestrationCapacityExceededError (ORCHESTRATION_CAPACITY_EXCEEDED)
+│   └── ParserCapacityExceededError (PROCESSING_RESOURCE_LIMIT_EXCEEDED)
 └── ProcessorExecutionError (PROCESSOR_EXECUTION_ERROR)
+    ├── OrchestrationShutdownError (ORCHESTRATION_SHUTDOWN / RUNTIME_SHUTDOWN_INCOMPLETE)
+    └── ParserLimiterShutdownError (ORCHESTRATION_SHUTDOWN)
 ```
 
-Public exception messages and warnings are scrubbed using `_sanitize_message` to eliminate Windows drive letters, UNC shares, POSIX directories, and relative storage paths, replacing them with `[redacted_path]`.
+Public exception messages and warnings are scrubbed using `_sanitize_message` to strip NUL bytes (`\x00`), eliminate Windows drive letters, UNC shares, POSIX directories, and relative storage paths (`[redacted_path]`), and redact database DSN URIs (`[redacted_uri]`) and `Bearer`/JWT tokens (`[redacted_token]`).
 
 ---
 
@@ -295,7 +303,7 @@ The `DocumentProcessing` entity (`app/db/models/document_processing.py`) maps to
      - `failed`: `started_at IS NOT NULL AND finished_at IS NOT NULL AND result IS NULL AND error_code IS NOT NULL`
      - `cancelled`: `finished_at IS NOT NULL AND result IS NULL AND error_code IS NULL`
 2. **Database Trigger (`trg_document_processings_transitions`)**:
-   - Added via migration `0013_doc_proc_transitions` as a `BEFORE UPDATE` trigger on `document_processings`.
+   - Added via migration `0013_doc_proc_transitions` as a `BEFORE UPDATE` trigger on `document_processings`, and strengthened to unconditional full-row terminal immutability in migration `0014_doc_proc_terminal_immut`.
    - Compares `OLD.status` vs `NEW.status` to enforce valid state transitions at the raw PostgreSQL layer.
    - Strictly blocks ALL UPDATE operations on records in terminal states (`succeeded`, `failed`, `cancelled`), guaranteeing full column-level immutability (`status`, `result`, `error_code`, `error_message`, `started_at`, `finished_at`, `updated_at`, etc.) at the raw PostgreSQL layer.
    - Prevents raw SQL resurrection or post-terminal mutation even if all row fields are modified concurrently.
@@ -377,15 +385,15 @@ Processors must never assume direct filesystem access or unmetered in-memory buf
 - **Queue-Counting Semantics & Concurrency Limits**:
   - `max_active_parsers` (default: `PROCESSING_MAX_ACTIVE_PARSERS` or `min(8, max(2, os.cpu_count()))`) bounds concurrent worker thread parsing.
   - `max_queued_parsers` (default: `PROCESSING_MAX_QUEUED_PARSERS` or `max_active * 4`) bounds requests waiting to acquire an active execution permit.
-  - In `acquire_slot()`, incoming requests increment `_queued_count`. If `_queued_count >= max_queued`, excess requests are rejected immediately with `ProcessingResourceLimitExceededError` without consuming permits. Once an active slot permit is acquired, `_queued_count` decrements and the request transitions from queued to active.
+  - In `acquire_slot()`, if a semaphore permit is immediately free (`not sem.locked()`), the caller acquires an active slot immediately—even when `max_queued=0`. Only when all active slots are occupied does it check `if self._queued_count >= self.max_queued`, raising `ParserCapacityExceededError` cleanly without waiting. Otherwise it increments `_queued_count` and decrements it atomically in `finally:` upon wakeup or cancellation.
 - **Event-Loop Safety & Lazy Primitive Binding**:
   - `ParserCapacityLimiter` lazily initializes its `asyncio.Semaphore` and `asyncio.Lock` against `asyncio.get_running_loop()`. This prevents `RuntimeError` when limiter or processor instances are shared across separate test event loops.
   - Worker completion callbacks invoke `loop.call_soon_threadsafe(target_sem.release)` with loop liveness checks (`if not loop.is_closed():`), ensuring thread-safe slot release back to the event loop.
 - **Executor Lifecycle & Ownership**:
   - `ParserCapacityLimiter` owns its `ThreadPoolExecutor(max_workers=max_active)` instance (created once per limiter, not per request).
-  - `PDFProcessor` delegates parser capacity management and thread-pool ownership to its `ParserCapacityLimiter`. Calling `PDFProcessor.close(*, wait=False, cancel_futures=True)` forwards to `limiter.shutdown(wait=wait, cancel_futures=cancel_futures)`, which sets `_is_shutdown = True`, wakes any callers waiting in `acquire_slot()` (raising `ProcessorExecutionError` and cleaning up their staged temp files without leaking semaphore permits), rejects new submissions immediately, and calls `ThreadPoolExecutor.shutdown(wait=wait, cancel_futures=cancel_futures)`.
+  - `PDFProcessor` delegates parser capacity management and thread-pool ownership to its `ParserCapacityLimiter`. Calling `PDFProcessor.close(*, wait=False, cancel_futures=True)` forwards to `limiter.shutdown(wait=wait, cancel_futures=cancel_futures)`, which sets `_is_shutdown = True`, wakes any callers waiting in `acquire_slot()` (raising `ParserLimiterShutdownError` and cleaning up their staged temp files without leaking semaphore permits), rejects new submissions immediately, and calls `ThreadPoolExecutor.shutdown(wait=wait, cancel_futures=cancel_futures)`.
   - When `cancel_futures=True` cancels a pending `concurrent.futures.Future` in the executor's internal queue before a worker thread starts it, `_on_cf_done` immediately unlinks `temp_path` and releases the semaphore slot via `release_slot_from_thread(loop, active_sem)`. Any worker thread already running preserves its temp file until physical completion.
-  - `register_builtin_processors()` (`app/processing/processors/__init__.py`) instantiates `PDFProcessor()` (and thus its `ThreadPoolExecutor`) into the target or process-default `ProcessorRegistry`. Because Phase 4.1–4.3 intentionally keep the processing subsystem decoupled from FastAPI and background worker infrastructure, FastAPI's `lifespan` does not yet call `close()` on registered processors. **Phase 4.5 (Orchestration & API)** and **Phase 5 (Workers)** are responsible for integrating registry initialization and calling `processor.close()` during application/worker shutdown.
+  - `register_builtin_processors()` (`app/processing/processors/__init__.py`) instantiates `PDFProcessor` and `ImageProcessor` sharing one `ParserCapacityLimiter`. In the complete FastAPI application (`app/main.py` lifespan, integrated in Phase 4.5/4.6), `ProcessingRuntime` owns that registry, limiter, and executor, calling `ProcessingRuntime.shutdown()` cleanly during application shutdown. (Standalone unit/library users of `register_builtin_processors()` remain responsible for closing their registry's processors.)
 
 ### D. Safe Page-Tree Limit Enforcement & Structural Validation
 
@@ -474,9 +482,9 @@ Phase 4.5 introduces `ProcessingOrchestrator` (`app/services/processing_orchestr
 1. **Candidate Inspection & Orchestration Slot Acquisition**: Acquires an orchestration permit (`PROCESSING_MAX_CONCURRENT_ORCHESTRATIONS`) from `ProcessingRuntime` (`OrchestrationCapacityExceededError` / `OrchestrationShutdownError` reject before creating a `pending` row). Reads candidate `Document` metadata (`deletion_pending_at` guard) and verifies a candidate processor exists for the stored `content_type`. If no candidate exists, creates a `pending` execution and persists a deterministic `FAILED` terminal state (`UNSUPPORTED_DOCUMENT_FORMAT`) rather than leaving an orphaned pending row.
 2. **Short `PENDING` -> `RUNNING` Creation**: Opens a short PostgreSQL session via `session_factory` to create the `pending` execution record and closes the session before opening storage.
 3. **Pre-Run Deletion Guard & `RUNNING` Transition**: Re-opens a short transaction, locks `Document` before `DocumentProcessing`, verifies `deletion_pending_at is None`, and transitions `pending -> running`. If `deletion_pending_at` is set, transitions `pending -> cancelled` and raises `DocumentPendingDeletionError`.
-4. **Single-Open Format Detection & Stream Execution**: Calls `storage.open(storage_key)` **once** inside an explicit `finally:` close guard. Uses `FormatDetector.detect_and_verify()` and wraps the forward stream in `PrefixedStreamReader` so neither storage nor `PDFProcessor` / `ImageProcessor` re-opens the object. Reconciles detected format against `registry.get_processor_for_format(detected_format)`.
-5. **Bounded Result Validation & Safe Persistence**: Validates `ProcessingResult` size (`<= context.limits.max_result_size_bytes`, default 32 MiB) without silent truncation, runs path/secret leak checks, and persists `SUCCEEDED` or `PARTIAL_SUCCESS` JSONB results via `ProcessingLifecycleService.complete_execution()`.
-6. **Uncertain-Commit Reconciliation (`_reconcile_completion_commit`)**: If `complete_execution()` raises after attempting commit (e.g., dropped connection or ambiguous DB failure), opens a fresh session to inspect whether the terminal payload and timestamps already landed on disk (`SUCCEEDED` / `PARTIAL_SUCCESS`) before recording failure.
+4. **Single-Open Format Detection & Stream Execution**: Calls `storage.open(storage_key)` **once** inside an explicit `finally:` close guard. Uses `FormatDetector.detect()` and wraps the forward stream in `PrefixedStreamReader` so neither storage nor `PDFProcessor` / `ImageProcessor` re-opens the object. Reconciles detected format against `registry.get_processor_for_format(detected_mime)`.
+5. **Bounded Result Validation & Safe Persistence**: Validates `ProcessingResult` size (`<= context.limits.max_result_size_bytes`, default 32 MiB) without silent truncation, runs path/secret/NUL leak checks, and persists lifecycle status `succeeded` (with `ProcessingResult.status` carrying `"success"` or `"partial_success"`) via `ProcessingLifecycleService.complete_execution()`.
+6. **Uncertain-Commit Reconciliation (`_reconcile_completion_commit`)**: If `complete_execution()` raises after attempting commit (e.g., dropped connection or ambiguous DB failure), opens a fresh session to inspect whether the terminal lifecycle status (`succeeded`) already landed on disk before recording failure.
 7. **Retrieval Helpers**: `get_execution()`, `get_execution_result()`, and `list_document_executions()` provide structured access to persisted execution records and validated JSONB payloads.
 
 ### B. Transaction Boundaries, Locking & Cancellation Safety
@@ -492,6 +500,7 @@ Phase 4.5 introduces `ProcessingOrchestrator` (`app/services/processing_orchestr
   2. Active orchestrations receive a bounded graceful drain window (`drain_timeout`).
   3. If `drain_timeout` expires while workflows remain active, Stage 2 triggers `ParserCapacityLimiter.abort_waiting()`, cancels tracked active tasks, and waits up to `cancel_grace_timeout` for reader cleanup and shielded DB cancellation persistence. If any workflow still refuses to terminate, `shutdown()` raises `OrchestrationShutdownError(code="RUNTIME_SHUTDOWN_INCOMPLETE")` and `lifespan()` skips `storage.close()` / `close_engine()` while dependencies remain in use.
   4. Once `_active_orchestrations == 0`, `self._limiter.shutdown(...)` runs off the event loop via `asyncio.to_thread(...)`, propagating any executor shutdown error while still closing storage and DB engine cleanly.
+- **Parser Queue Zero-Queue Semantics (`_runtime.py`)**: `ParserCapacityLimiter.acquire_slot()` permits immediate active slot acquisition (`not sem.locked()`) before evaluating `_queued_count >= max_queued`, ensuring valid `PROCESSING_MAX_QUEUED_PARSERS=0` limits allow active worker slots while rejecting overflow immediately (`ParserCapacityExceededError`). Concurrent executor shutdown `RuntimeError` during `submit()` maps cleanly to `ParserLimiterShutdownError` (`503`).
 - **Temp-File Cleanup Hardening (`_runtime.py`)**: `_safe_unlink()` returns a boolean indicating actual removal and records stubborn/locked paths into a bounded retry buffer (`MAX_DEFERRED_CLEANUP_PATHS = 256`); `_AsyncSpoolingTempFile.cleanup()` marks `_unlinked = True` only on confirmed removal; `ProcessingRuntime.shutdown()` invokes `drain_deferred_temp_cleanups()` after worker threads join.
 
 ---
@@ -500,7 +509,7 @@ Phase 4.5 introduces `ProcessingOrchestrator` (`app/services/processing_orchestr
 
 Phase 4.6 exposes `ProcessingOrchestrator` via authenticated REST endpoints mounted under `/api/v1/documents` ([app/api/v1/processing.py](file:///c:/docker/OCR/app/api/v1/processing.py)) without duplicating lifecycle logic in route handlers:
 
-- **`POST /api/v1/documents/{document_id}/processing`**: Verifies JWT authentication (`get_current_user`) and document ownership (`404` on missing/foreign, `409` on pending deletion), immediately closes the pre-check DB transaction so no idle connection spans parsing, and delegates to `orchestrator.process_document(document_id)`. Executes synchronously inline and returns `200 OK` (`ProcessingExecutionResponse`). Repeated or concurrent calls create distinct execution attempts in `document_processings`. Client disconnect propagates `asyncio.CancelledError` into `ProcessingOrchestrator`, persisting `cancelled` cleanly.
+- **`POST /api/v1/documents/{document_id}/processing`**: Verifies JWT authentication (`get_current_user`) and document ownership (`404` on missing/foreign, `409` on pending deletion), rejects unexpected request body fields (`ProcessingTriggerRequest` with `extra="forbid"` -> `422`), immediately closes the pre-check DB transaction so no idle connection spans parsing, and delegates to `orchestrator.process_document(document_id)`. Executes synchronously inline and returns `200 OK` (`ProcessingExecutionResponse`). Repeated or concurrent calls create distinct execution attempts in `document_processings`. Client disconnect (when propagated by the ASGI server as `asyncio.CancelledError`) invokes shielded cancellation persistence (`5.0s` bounded timeout) and keeps parser worker slots/temp files held until underlying threads exit physically.
 - **`GET /api/v1/documents/{document_id}/processing`**: Owner-scoped paginated execution history (`1 <= limit <= 100`, `offset >= 0`, optional validated `status` filter), deterministically ordered `(created_at DESC, id DESC)`.
 - **`GET /api/v1/documents/{document_id}/processing/{execution_id}`**: Owner-scoped execution detail verifying both document ownership and `execution.document_id == document_id` (`get_execution_for_document`), preventing UUID-enumeration IDOR attacks (`404`).
 - **`GET /api/v1/documents/{document_id}/processing/{execution_id}/result`**: Owner-scoped result retrieval via `get_execution_result_for_document()`, re-validating JSONB through `ProcessingResult` and re-running internal leak checks (`_validate_no_internal_leaks`) before mapping into `ProcessingResultResponse` (`extra="forbid"`). Returns `409` (`PROCESSING_RESULT_NOT_READY` / `PROCESSING_RESULT_UNAVAILABLE`) for non-succeeded executions and `404` (`PROCESSING_RESULT_NOT_FOUND`) when missing.
@@ -508,7 +517,17 @@ Phase 4.6 exposes `ProcessingOrchestrator` via authenticated REST endpoints moun
 
 ---
 
-## 12. Deferred Work
+## 12. Security & Reliability Hardening Guarantees & Operational Limits (Phases 4.7–4.8)
+
+- **PostgreSQL JSONB & Metadata Sanitization**: `PDFProcessor` strips embedded NUL bytes (`\x00`), applies path/DSN/token sanitization (`_sanitize_message`) to document metadata fields (`/Title`, `/Author`, `/Subject`, `/Creator`, `/Producer`, `pdf_version`, dates), and enforces `math.isfinite()` on page geometry coordinates (`/MediaBox`, `/CropBox`). `ProcessingOrchestrator._validate_result()` explicitly rejects serialized results containing `\u0000` or `\x00` prior to PostgreSQL `JSONB` updates, and `_validate_no_internal_leaks()` scans both unescaped scalar string values and JSON representations across `warnings`, top-level `metadata`, `pages[*].metadata`, `statistics`, `error_message`, and `error_code` for `storage_key`, normalized `temp_root`, POSIX/Windows/UNC paths, DB DSNs, and Bearer/JWT tokens.
+- **Known Operational Limits**:
+  - Synchronous HTTP `POST /processing` requests tie an ASGI connection until completion or cancellation (`PROCESSING_TIMEOUT_SECONDS`, default `60.0s`).
+  - Failed DB cancellation commits during shutdown/disconnect are logged explicitly with sanitized diagnostics rather than masked or falsely reported as persisted (`_handle_cancellation` limits shielded persistence wait to `5.0s`).
+  - In-process `pypdf` and `Pillow` C codecs share container memory; hard per-job OS process memory isolation belongs to Phase 5 workers.
+
+---
+
+## 13. Deferred Work
 
 The following capabilities are intentionally deferred to subsequent roadmap phases:
 - **Phase 5**: Background workers, message queues, and async tasks (Celery/Redis/ARQ) with asynchronous `202 Accepted` dispatch and OS-level worker isolation.

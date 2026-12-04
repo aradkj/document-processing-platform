@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import Any
@@ -89,7 +90,7 @@ def _format_pdf_date(val: Any) -> str | None:
     if isinstance(val, (datetime.datetime, datetime.date)):
         return val.isoformat()
     if isinstance(val, str):
-        clean = val.strip()
+        clean = str(val).replace("\x00", "").strip()
         if not clean:
             return None
         if clean.startswith("D:"):
@@ -103,17 +104,40 @@ def _format_pdf_date(val: Any) -> str | None:
                     return dt.isoformat()
             except Exception:
                 pass
-        return clean
-    return str(val)
+        sanitized = _sanitize_message(clean)
+        if len(sanitized) > MAX_METADATA_FIELD_LENGTH:
+            return sanitized[:MAX_METADATA_FIELD_LENGTH]
+        return sanitized
+    cleaned = _sanitize_message(str(val).replace("\x00", "").strip())
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_METADATA_FIELD_LENGTH:
+        return cleaned[:MAX_METADATA_FIELD_LENGTH]
+    return cleaned
+
+
+def _safe_pdf_info_value(info: Any, attr_name: str, pdf_key: str) -> Any:
+    """Safely read a pypdf DocumentInformation field with fallback to raw key lookup."""
+    try:
+        val = getattr(info, attr_name, None)
+        if val is not None:
+            return val
+    except Exception:
+        pass
+    try:
+        return info.get(pdf_key)
+    except Exception:
+        return None
 
 
 def _truncate_meta_field(val: Any) -> str | None:
-    """Normalize and truncate individual metadata string field to prevent oversized payloads."""
-    if val is None:
+    """Normalize, sanitize, and truncate individual metadata string field safely."""
+    if val is None or isinstance(val, (bytes, bytearray, memoryview)):
         return None
-    s = str(val).strip()
+    s = str(val).replace("\x00", "").strip()
     if not s:
         return None
+    s = _sanitize_message(s)
     if len(s) > MAX_METADATA_FIELD_LENGTH:
         return s[:MAX_METADATA_FIELD_LENGTH]
     return s
@@ -365,6 +389,9 @@ class _TextVisitor:
     def __call__(self, text: str, cm: Any, tm: Any, font_dict: Any, font_size: Any) -> None:
         if not text:
             return
+        text = text.replace("\x00", "")
+        if not text:
+            return
         chunk_raw = text.encode("utf-8")
         chunk_len = len(chunk_raw)
 
@@ -463,18 +490,18 @@ def _parse_pdf_sync(
         modification_date = None
 
         if info is not None:
-            title = getattr(info, "title", None) or info.get("/Title")
-            author = getattr(info, "author", None) or info.get("/Author")
-            subject = getattr(info, "subject", None) or info.get("/Subject")
-            creator = getattr(info, "creator", None) or info.get("/Creator")
-            producer = getattr(info, "producer", None) or info.get("/Producer")
-            raw_cd = getattr(info, "creation_date", None) or info.get("/CreationDate")
-            raw_md = getattr(info, "modification_date", None) or info.get("/ModDate")
+            title = _safe_pdf_info_value(info, "title", "/Title")
+            author = _safe_pdf_info_value(info, "author", "/Author")
+            subject = _safe_pdf_info_value(info, "subject", "/Subject")
+            creator = _safe_pdf_info_value(info, "creator", "/Creator")
+            producer = _safe_pdf_info_value(info, "producer", "/Producer")
+            raw_cd = _safe_pdf_info_value(info, "creation_date", "/CreationDate")
+            raw_md = _safe_pdf_info_value(info, "modification_date", "/ModDate")
             creation_date = _format_pdf_date(raw_cd)
             modification_date = _format_pdf_date(raw_md)
 
         metadata: dict[str, Any] = {
-            "pdf_version": str(pdf_version) if pdf_version else "unknown",
+            "pdf_version": _truncate_meta_field(pdf_version) or "unknown",
             "page_count": total_pages,
             "title": _truncate_meta_field(title),
             "author": _truncate_meta_field(author),
@@ -488,6 +515,10 @@ def _parse_pdf_sync(
             "has_launch_actions": has_launch,
             "has_embedded_files": has_files,
         }
+
+        for _key in list(metadata.keys()):
+            if isinstance(metadata[_key], str):
+                metadata[_key] = _sanitize_message(metadata[_key].replace("\x00", ""))
 
         # Validate metadata size boundary
         import json
@@ -522,15 +553,22 @@ def _parse_pdf_sync(
 
             try:
                 if page.mediabox:
-                    width = float(page.mediabox.width)
-                    height = float(page.mediabox.height)
-                    mediabox_coords = [float(x) for x in page.mediabox]
+                    w_val = float(page.mediabox.width)
+                    h_val = float(page.mediabox.height)
+                    coords = [float(x) for x in page.mediabox]
+                    if math.isfinite(w_val) and math.isfinite(h_val):
+                        width = w_val
+                        height = h_val
+                    if all(math.isfinite(c) for c in coords):
+                        mediabox_coords = coords
             except Exception:
                 pass
 
             try:
                 if page.cropbox:
-                    cropbox_coords = [float(x) for x in page.cropbox]
+                    coords = [float(x) for x in page.cropbox]
+                    if all(math.isfinite(c) for c in coords):
+                        cropbox_coords = coords
             except Exception:
                 pass
 

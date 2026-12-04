@@ -218,13 +218,18 @@ class ProcessingRuntime:
 
         self._is_shutdown = True
         state_lock, idle_event, shutdown_lock = self._get_loop_primitives()
+        async with state_lock:
+            self._is_shutdown = True
+            has_active = self._active_orchestrations > 0
 
         async with shutdown_lock:
-            if self._executor_closed and self._active_orchestrations == 0:
+            if self._executor_closed and not has_active and self._active_orchestrations == 0:
                 return
 
             # Stage 1: Graceful drain window for already-running orchestrations
-            if self._active_orchestrations > 0:
+            async with state_lock:
+                active_now = self._active_orchestrations
+            if active_now > 0:
                 if drain_timeout is None:
                     await idle_event.wait()
                 elif drain_timeout > 0:

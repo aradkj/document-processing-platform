@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Patterns to detect potential filesystem paths that must not leak to external clients
+# Patterns to detect potential filesystem paths and credentials that must not leak to external clients
 _PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Windows drive paths: C:\dir\file.ext or D:/path/file.ext
     re.compile(r"[a-zA-Z]:[\\/][^\s'\"<>\(\)\[\]\{\}]+", re.IGNORECASE),
@@ -25,12 +25,23 @@ _PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"/(?:[a-zA-Z0-9._-]+/){2,}[^\s'\"<>\(\)\[\]\{\}]*", re.IGNORECASE),
 )
 
+_DSN_PATTERN = re.compile(
+    r"(?:postgresql(?:\+asyncpg)?|postgres|mysql|redis|amqp|mongodb)://[^\s'\"<>\(\)\[\]\{\}]+",
+    re.IGNORECASE,
+)
+_BEARER_PATTERN = re.compile(r"\bBearer\s+[A-Za-z0-9._-]+", re.IGNORECASE)
+_JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+
 
 def _sanitize_message(message: str) -> str:
-    """Scrub potential filesystem paths and sensitive prefixes from error messages."""
+    """Scrub NUL bytes, filesystem paths, DSN URIs, and tokens from error messages."""
+    clean = message.replace("\x00", "")
     for pattern in _PATH_PATTERNS:
-        message = pattern.sub("[redacted_path]", message)
-    return message
+        clean = pattern.sub("[redacted_path]", clean)
+    clean = _DSN_PATTERN.sub("[redacted_uri]", clean)
+    clean = _BEARER_PATTERN.sub("Bearer [redacted_token]", clean)
+    clean = _JWT_PATTERN.sub("[redacted_token]", clean)
+    return clean
 
 
 class ProcessingError(Exception):

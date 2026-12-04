@@ -14,6 +14,12 @@ from app.processing.result import ProcessingResult, _check_json_serializable
 from app.processing.types import ProcessingStatus
 
 
+class ProcessingTriggerRequest(BaseModel):
+    """Explicit empty trigger contract rejecting unexpected client-supplied fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class ProcessingErrorDetail(BaseModel):
     """Safe, structured error detail returned by processing endpoints."""
 

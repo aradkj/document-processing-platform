@@ -313,20 +313,22 @@ class ParserCapacityLimiter:
     async def acquire_slot(self) -> None:
         """Acquire a parser execution slot, rejecting if shut down or queue limit is exceeded."""
         sem, lock, shutdown_event = self._get_loop_primitives()
+        queued = False
         async with lock:
             if self._is_shutdown or shutdown_event.is_set():
                 raise ParserLimiterShutdownError("Parser capacity limiter has been shut down.")
+            # Allow immediate slot acquisition even when max_queued == 0 if an active slot is free
+            if not sem.locked():
+                await sem.acquire()
+                return
             if self._queued_count >= self.max_queued:
                 raise ParserCapacityExceededError(
                     f"Parser queue capacity exceeded ({self.max_queued} queued jobs)."
                 )
             self._queued_count += 1
+            queued = True
 
         try:
-            if not sem.locked() and not shutdown_event.is_set():
-                await sem.acquire()
-                return
-
             acq_task = asyncio.create_task(sem.acquire())
             sd_task = asyncio.create_task(shutdown_event.wait())
             try:
@@ -338,14 +340,24 @@ class ParserCapacityLimiter:
                 for task in (acq_task, sd_task):
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(acq_task, sd_task, return_exceptions=True)
+                drain_fut = asyncio.gather(acq_task, sd_task, return_exceptions=True)
+                while not drain_fut.done():
+                    try:
+                        await asyncio.shield(drain_fut)
+                    except asyncio.CancelledError:
+                        pass
                 if acq_task.done() and not acq_task.cancelled() and acq_task.exception() is None:
                     sem.release()
                 raise
 
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            drain_pending = asyncio.gather(*pending, return_exceptions=True)
+            while not drain_pending.done():
+                try:
+                    await asyncio.shield(drain_pending)
+                except asyncio.CancelledError:
+                    pass
 
             if self._is_shutdown or (sd_task in done and acq_task not in done):
                 if acq_task.done() and not acq_task.cancelled() and acq_task.exception() is None:
@@ -354,8 +366,8 @@ class ParserCapacityLimiter:
 
             acq_task.result()
         finally:
-            async with lock:
-                self._queued_count -= 1
+            if queued:
+                self._queued_count = max(0, self._queued_count - 1)
 
     def release_slot_from_thread(
         self,
@@ -488,8 +500,18 @@ async def run_spooled_in_limited_executor[T](
         active_sem = limiter._get_semaphore()
 
         cancel_token = threading.Event()
+        slot_release_lock = threading.Lock()
+        slot_released = False
         loop = asyncio.get_running_loop()
         temp_path = spooler.path
+
+        def _release_once_from_thread() -> None:
+            nonlocal slot_released
+            with slot_release_lock:
+                if slot_released:
+                    return
+                slot_released = True
+            limiter.release_slot_from_thread(loop, active_sem)
 
         def _worker_wrapper() -> tuple[bool, T | None]:
             try:
@@ -501,16 +523,23 @@ async def run_spooled_in_limited_executor[T](
                 finally:
                     _safe_unlink(temp_path)
             finally:
-                limiter.release_slot_from_thread(loop, active_sem)
+                _release_once_from_thread()
 
-        cf_future = limiter.executor.submit(_worker_wrapper)
+        try:
+            cf_future = limiter.executor.submit(_worker_wrapper)
+        except RuntimeError as exc:
+            if limiter.is_shutdown:
+                raise ParserLimiterShutdownError(
+                    "Parser capacity limiter has been shut down."
+                ) from exc
+            raise
         spool_ownership_transferred = True
         dispatched_to_thread = True
 
         def _on_cf_done(fut: concurrent.futures.Future[Any]) -> None:
             if fut.cancelled():
                 _safe_unlink(temp_path)
-                limiter.release_slot_from_thread(loop, active_sem)
+                _release_once_from_thread()
 
         cf_future.add_done_callback(_on_cf_done)
         raw_async_future = asyncio.wrap_future(cf_future)
