@@ -176,6 +176,16 @@ def create_application() -> FastAPI:
             "displayRequestDuration": True,
         },
         lifespan=lifespan,
+        # Disable FastAPI's default native OTel middleware: the service uses stdlib
+        # structured JSON logging (app.core.logging) and avoids unconfigured OTel
+        # _logs.get_logger() incompatibilities across opentelemetry-api releases.
+        telemetry={
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        },
     )
 
     @app.exception_handler(Exception)
