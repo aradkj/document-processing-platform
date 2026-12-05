@@ -15,6 +15,7 @@ from app.db.session import get_db_session, get_session_factory
 from app.processing.runtime import ProcessingRuntime
 from app.services.auth import get_user_by_id
 from app.services.processing_orchestrator import ProcessingOrchestrator
+from app.services.processing_queue import ProcessingQueueService
 from app.storage import StorageBackend, get_storage
 from app.storage.exceptions import StorageError
 
@@ -222,3 +223,10 @@ def get_processing_orchestrator(
         storage=storage,
         runtime=runtime,
     )
+
+
+def get_processing_queue_service(
+    session_factory: Annotated[async_sessionmaker[AsyncSession], Depends(get_db_session_factory)],
+) -> ProcessingQueueService:
+    """Construct ProcessingQueueService wired to the configured async session factory."""
+    return ProcessingQueueService(session_factory=session_factory)

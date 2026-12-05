@@ -116,7 +116,7 @@ class ProcessingExecutionResponse(BaseModel):
     )
     correlation_id: str | None = Field(
         default=None,
-        description="Correlation identifier for the synchronous request when executed inline",
+        description="Correlation identifier for the triggering request when created or dispatched",
         examples=["3f4e2d1c0b9a8f7e6d5c4b3a29181716"],
     )
     created_at: datetime = Field(

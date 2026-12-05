@@ -4,11 +4,12 @@ A modern, high-performance, and secure asynchronous backend for the Document Pro
 
 ## Current Phase
 
-**Phase 5.1 — Durable Job Queue & Worker Runtime Foundation (Verified)**
+**Phase 5.2 — Asynchronous Processing API Dispatch (Verified)**
 
-The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1), Document Models (Phase 3.2), Secure Document Upload (Phase 3.3), Listing & Metadata Management (Phase 3.4), Secure Download & Coordinated Deletion (Phase 3.5), Processing Foundation (Phase 4.1), Processing Lifecycle & Persistence (Phase 4.2), Secure Document Detection & PDF Processing Engine (Phase 4.3), Secure Image Processing Engine (Phase 4.4), Processing Orchestration & Result Storage (Phase 4.5), Processing API Integration (Phase 4.6), Security & Reliability Hardening (Phase 4.7), Final Verification & Phase 5 Readiness Certification (Phase 4.8), and Durable Job Queue & Worker Runtime Foundation (Phase 5.1):
-- **Durable Queue & Isolated Workers (Phase 5.1):** PostgreSQL-native durable job queue (`ProcessingJob`, migration `0015_durable_processing_jobs`) with `SKIP LOCKED` atomic claiming, monotonic `fencing_token` ownership guards, background lease heartbeats, exponential backoff retries + dead-letter classification (`ProcessingQueueService`), stale-lease crash recovery, startup temp scavenging, and independent non-root worker processes (`python -m app.workers`, `app/workers/`) cleanly isolated from the synchronous HTTP API (`POST /processing` stays synchronous `200 OK` until Phase 5.2).
-- **Processing REST API (Phase 4.6):** Versioned `/api/v1/documents/{document_id}/processing` endpoints (`POST /processing`, `GET /processing`, `GET /processing/{execution_id}`, `GET /processing/{execution_id}/result`) exposing synchronous in-process processing over `ProcessingOrchestrator` and the application-owned `ProcessingRuntime`. Enforces JWT authentication, strict document ownership (`404` anti-IDOR isolation), pending-deletion rejection (`409`), centralized sanitized HTTP error mapping (`401`, `404`, `409`, `415`, `422`, `429` with `Retry-After`, `503` with `Retry-After`, `504`, `500`), and strict Pydantic (`extra="forbid"`) serialization.
+The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1), Document Models (Phase 3.2), Secure Document Upload (Phase 3.3), Listing & Metadata Management (Phase 3.4), Secure Download & Coordinated Deletion (Phase 3.5), Processing Foundation (Phase 4.1), Processing Lifecycle & Persistence (Phase 4.2), Secure Document Detection & PDF Processing Engine (Phase 4.3), Secure Image Processing Engine (Phase 4.4), Processing Orchestration & Result Storage (Phase 4.5), Processing API Integration (Phase 4.6), Security & Reliability Hardening (Phase 4.7), Final Verification & Phase 5 Readiness Certification (Phase 4.8), Durable Job Queue & Worker Runtime Foundation (Phase 5.1), and Asynchronous Processing API Dispatch (Phase 5.2):
+- **Asynchronous Processing API Dispatch (Phase 5.2):** `POST /api/v1/documents/{document_id}/processing` authenticates the caller, verifies document ownership (`404` anti-IDOR) and active state (`409` if pending deletion), validates format support via the lifespan `ProcessingRuntime.registry`, atomically commits a `pending` `DocumentProcessing` execution and a `queued` `ProcessingJob` via `ProcessingQueueService.submit_document_job()`, and returns **`202 Accepted`** with `Location: /api/v1/documents/{document_id}/processing/{execution_id}` and `X-Correlation-ID` without executing format parsing inside the HTTP request.
+- **Polling & Result Workflow:** Clients poll `GET /api/v1/documents/{document_id}/processing/{execution_id}` (or list history via `GET /api/v1/documents/{document_id}/processing`) to observe lifecycle progression (`pending` -> `running` -> `succeeded` / `failed` / `cancelled`) without exposing internal `claim_token`, `fencing_token`, or worker identifiers. While `pending` or `running`, `GET .../result` returns `409 PROCESSING_RESULT_NOT_READY`; once `succeeded`, `GET .../result` returns validated extracted metadata/text (`200 OK`).
+- **Durable Queue & Isolated Workers (Phase 5.1 + Clock Hardening):** PostgreSQL-native durable job queue (`ProcessingJob`, migration `0015_durable_processing_jobs`) using PostgreSQL server `clock_timestamp()` as the authoritative time source for `available_at` scheduling, `SKIP LOCKED` claims, lease renewals, and stale-lease recovery, paired with monotonic DB-anchored worker heartbeat deadlines (`time.monotonic()`). Workers run as independent non-root OS processes (`python -m app.workers`, `app/workers/`) isolated from the API process; queued jobs survive API restarts and execute whenever workers come online.
 - **Processing Orchestration & Runtime Lifecycle (`ProcessingOrchestrator`, `ProcessingRuntime`):** Internal orchestration service coordinating candidate format checks, short PostgreSQL transactions (`pending` -> `running` -> terminal status), canonical row lock ordering (`Document` -> `DocumentProcessing`), single-open `StorageBackend` + `FormatDetector` + `PrefixedStreamReader` execution, bounded JSONB result persistence (`PROCESSING_MAX_RESULT_SIZE_BYTES`), uncertain-commit reconciliation, shielded cancellation persistence, deletion coordination, and document-scoped retrieval helpers. `ProcessingRuntime` owns the built-in `ProcessorRegistry`, shared `ParserCapacityLimiter`, and single `ThreadPoolExecutor`, wired into FastAPI `lifespan` with multi-stage graceful shutdown + forced-abort resource protection.
 - **Image Processing Engine (`ImageProcessor`):** Thread-delegated image processor powered by `Pillow` (`MIT-CMU`, bundling native C codecs for JPEG/PNG/TIFF/WebP) implementing `BaseProcessor` without OCR or AI inference. Performs magic-byte + decoded-format cross-checking, pre-decode pixel/dimension decompression-bomb limits, bounded multi-frame TIFF/animated WebP analysis, non-destructive EXIF orientation calculation, privacy-safe EXIF allowlisting (stripping GPS/MakerNote/binary blobs), and shared `ParserCapacityLimiter` / `_AsyncSpoolingTempFile` concurrency and cleanup guarantees.
 - **PDF Processing Engine (`PDFProcessor`):** Thread-delegated pure-Python PDF processor powered by `pypdf` (BSD 3-Clause, zero native C shared library dependencies) implementing `BaseProcessor` without event-loop blocking.
@@ -23,7 +24,7 @@ The platform provides a comprehensive architecture across Authentication (Phase 
 - **Authenticated Document Listing (Phase 3.4):** SQL-level owner isolation, deterministic pagination, multi-column sorting, and sanitized substring search (`ILIKE`).
 - **Secure Document Upload (Phase 3.3):** Bounded streaming upload with magic-byte validation, atomic compensation, and SHA-256 integrity verification.
 
-*Note: Phase 4 synchronous HTTP `POST /processing` remains preserved in Phase 5.1 alongside the new internal durable queue and dedicated `python -m app.workers` runtime; converting HTTP submission to asynchronous `202 Accepted` belongs to Phase 5.2, and OCR/AI pipelines belong to Phase 10.*
+*Note: Document processing dispatch is asynchronous (`202 Accepted` queued in PostgreSQL) and executed by dedicated `python -m app.workers` processes. OCR and AI extraction pipelines belong to Phase 10.*
 
 ---
 
@@ -81,13 +82,13 @@ graph TD
 │   ├── main.py                # FastAPI entrypoint, OpenAPI metadata, lifespan & error handlers
 │   ├── api/
 │   │   ├── __init__.py
-│   │   ├── deps.py            # Reusable dependencies (get_current_user, runtime, storage, orchestrator)
+│   │   ├── deps.py            # Reusable dependencies (get_current_user, runtime, storage, queue, orchestrator)
 │   │   ├── health.py          # Liveness (/health) & Readiness (/ready) probes
 │   │   └── v1/
 │   │       ├── __init__.py    # Version 1 router aggregator
 │   │       ├── auth.py        # 10 Authentication endpoints (register, login, refresh, me, reset, etc.)
 │   │       ├── documents.py   # Document endpoints (upload, listing, metadata retrieval, download, deletion)
-│   │       └── processing.py  # Phase 4.6 Processing API endpoints (execute, history, detail, result)
+│   │       └── processing.py  # Phase 5.2 Async Processing API endpoints (202 dispatch, history, detail, result)
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── config.py          # Pydantic Settings with production guardrails
@@ -154,8 +155,8 @@ graph TD
 │   ├── phase-2-final-review.md
 │   ├── storage-architecture.md    # Storage architecture, security & streaming contracts (Phase 3.1)
 │   ├── document-architecture.md   # Document model, database integrity, upload & listing architecture (Phase 3.2 - 3.5)
-│   ├── processing-architecture.md # Processing architecture, engines, orchestration, API & queue (Phase 4.1 - 5.1)
-│   └── worker-operations.md       # Durable worker operations, scaling, recovery & triage runbook (Phase 5.1)
+│   ├── processing-architecture.md # Processing architecture, engines, orchestration, queue & API (Phase 4.1 - 5.2)
+│   └── worker-operations.md       # Durable worker operations, scaling, recovery & triage runbook (Phase 5.1 - 5.2)
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py            # Pytest fixtures, test database engine & HTTPX async clients
@@ -302,7 +303,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 python -m app.workers
 ```
 
-See [docs/worker-operations.md](file:///c:/docker/OCR/docs/worker-operations.md) for multi-worker Docker scaling, queue inspection queries, stale recovery, and shutdown behavior.
+See `docs/worker-operations.md` for multi-worker Docker scaling, queue inspection queries, stale recovery, clock-skew safety, and shutdown behavior. If no worker is currently running, `POST /processing` still commits jobs durably (`202 Accepted`) and workers process the backlog upon startup.
 
 Interactive API documentation:
 - **Swagger UI:** `http://localhost:8000/docs`
@@ -468,5 +469,5 @@ Phase 4 establishes the decoupled, secure document processing and extraction pip
 - **Phase 4.7 — Processing Security & Reliability Hardening (Completed)**: Full-pipeline security and concurrency hardening adding PDF NUL-byte and metadata sanitization (`\x00` removal + `math.isfinite` bounds), `PROCESSING_MAX_QUEUED_PARSERS=0` active-slot fast path, `pages[*].metadata` + DB DSN/Bearer/UNC leak detection, strict `ProcessingTriggerRequest` body rejection (`422`), and adversarial unit + live PostgreSQL verification.
 - **Phase 4.8 — Final Verification & Phase 5 Readiness Certification (Completed)**: Independent full-system Phase 4 audit adding DSN/Bearer/JWT & `\x00` scrubbing to `_sanitize_message`, raw-string backslash-proof temp-dir/leak validation, `_persist_failure_safe` explicit rollback, double-cancel slot safety, `pdf_version` field truncation, deterministic fault-injection/concurrency tests, documentation alignment, and Phase 5 architectural readiness certification.
 - **Phase 5.1 — Durable Job Queue & Worker Runtime Foundation (Completed)**: PostgreSQL-native `ProcessingJob` table (`0015_durable_processing_jobs`), `SKIP LOCKED` concurrent claims, monotonic fencing tokens, background heartbeats, exponential backoff + dead-lettering, stale-lease crash recovery, `python -m app.workers` non-root worker runtime, and Phase 4 carry-forward runtime/cleanup fixes.
-- **Phase 5.2+ — Asynchronous Processing API Dispatch (Next)**: Non-blocking `202 Accepted` queue submission on `POST /processing` and queue-aware polling workflows.
+- **Phase 5.2 — Asynchronous Processing API Dispatch (Completed)**: Non-blocking `202 Accepted` durable queue submission on `POST /api/v1/documents/{document_id}/processing` with `Location` polling header, independent worker execution, PostgreSQL authoritative `clock_timestamp()` lease/retry scheduling semantics, and API-to-worker E2E verification.
 - **Phase 10 — AI & OCR Pipelines (Planned)**: Optical character recognition (OCR), document intelligence, and semantic enrichment.

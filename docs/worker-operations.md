@@ -1,12 +1,13 @@
-# Document Processing Platform — Worker Operations Guide (Phase 5.1)
+# Document Processing Platform — Worker Operations Guide (Phase 5.1 – 5.2)
 
 ## 1. Architecture Overview
 
-Phase 5.1 introduces a PostgreSQL-native durable job queue (`processing_jobs`, migration `0015_durable_processing_jobs`) paired with dedicated OS worker processes (`python -m app.workers`).
+Phase 5.1 introduces a PostgreSQL-native durable job queue (`processing_jobs`, migration `0015_durable_processing_jobs`) paired with dedicated OS worker processes (`python -m app.workers`). Phase 5.2 integrates this queue with the public FastAPI processing API:
 
-- **Process Isolation:** API servers and workers run as completely independent OS processes/containers with zero shared Python objects, event loops, SQLAlchemy engines, or `ThreadPoolExecutor` instances.
+- **Process Isolation:** API servers and workers run as completely independent OS processes/containers with zero shared Python objects, event loops, SQLAlchemy engines, or `ThreadPoolExecutor` instances. FastAPI lifespan never initializes or spawns background worker loops.
+- **Async API Dispatch & Polling (`202 Accepted`):** `POST /api/v1/documents/{document_id}/processing` atomically commits a `pending` `DocumentProcessing` execution and `queued` `ProcessingJob` and returns `202 Accepted` with `Location: /api/v1/documents/{document_id}/processing/{execution_id}` and `X-Correlation-ID`. If no worker is currently running, accepted jobs persist durably in PostgreSQL and execute automatically when workers come online. Clients poll the `Location` endpoint until terminal status (`succeeded`, `failed`, or `cancelled`), then retrieve results from `.../result`.
 - **Delivery Model:** **At-least-once delivery** backed by atomic `SELECT ... FOR UPDATE SKIP LOCKED` claims, lease expiration (`WORKER_LEASE_DURATION_SECONDS`), background lease heartbeats (`WORKER_HEARTBEAT_INTERVAL_SECONDS`), and monotonically increasing `fencing_token` checks. It does **not** claim exactly-once execution; idempotent safeguards prevent duplicate `DocumentProcessing` records or stale overwrites.
-- **API Compatibility Boundary:** In Phase 5.1, `POST /api/v1/documents/{document_id}/processing` remains synchronous `200 OK` (Phase 4.6). `ProcessingQueueService` provides the internal durable submission/recovery API for worker consumers and Phase 5.2 asynchronous `202 Accepted` API integration.
+- **Authoritative DB Clock & Operational NTP Guidance:** All queue scheduling (`available_at`), lease grant/renewal (`lease_expires_at`, `last_heartbeat_at`), retry backoff timestamps, and stale-lease recovery predicates use PostgreSQL's server `clock_timestamp()`, while active workers track local heartbeat deadlines with `time.monotonic()` anchored to DB-relative lease durations. Hosts can safely exhibit wall-clock skew relative to PostgreSQL without premature lease theft or early expiration; standard NTP synchronization is still recommended for uniform log correlation timestamps (`timestamp`, `created_at`, `started_at`, `finished_at`).
 
 ---
 
@@ -92,7 +93,7 @@ Notice `docker-compose.yml` runs `worker` with `user: "1000:1000"`, `cap_drop: [
 
 1. **Error Classification (`classify_processing_error`):**
    - **Permanent (Immediate `dead` + execution `failed`):** `CorruptedDocumentError`, `EncryptedDocumentError`, `UnsupportedDocumentFormatError`, `InvalidProcessingInputError`, `ProcessingResourceLimitExceededError` (non-capacity), `ResultValidationError`, `StorageObjectNotFoundError`, `DocumentPendingDeletionError`, `DocumentNotFoundError`.
-   - **Transient (Scheduled retry up to `max_attempts`):** `ParserCapacityExceededError`, `OrchestrationCapacityExceededError`, `ProcessorTimeoutError`, `StorageError` (backend I/O), `SQLAlchemyError`, `ResultPersistenceError`, `ProcessorExecutionError`, `OrchestrationShutdownError`. While retries remain, `DocumentProcessing` stays in `running` and is finalized only on eventual success or exhaustion (`dead` -> execution `failed`).
+   - **Transient (Scheduled retry up to `max_attempts`):** `ParserCapacityExceededError`, `OrchestrationCapacityExceededError`, `ProcessorTimeoutError`, `StorageError` (backend I/O), `SQLAlchemyError`, `ResultPersistenceError`, `ProcessorExecutionError`, `OrchestrationShutdownError`. While retries remain (`queued` / `retry_scheduled` / `claimed` internally in PostgreSQL), the public API keeps the execution non-terminal (`pending` or `running`, so `GET .../result` returns `409 PROCESSING_RESULT_NOT_READY`) and finalizes only on eventual success (`succeeded`) or exhaustion (`dead` -> execution `failed`).
 2. **Stale-Lease Recovery:**
    - Every `WORKER_STALE_RECOVERY_INTERVAL_SECONDS`, workers scan `status = 'claimed' AND lease_expires_at <= now()`.
    - If `DocumentProcessing.status == 'succeeded'` (crash between DB persist and queue completion), recovery reconciles the job to `completed` cleanly without re-parsing.

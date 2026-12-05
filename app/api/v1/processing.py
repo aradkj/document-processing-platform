@@ -11,7 +11,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Respon
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_processing_orchestrator
+from app.api.deps import (
+    get_current_user,
+    get_processing_orchestrator,
+    get_processing_queue_service,
+    get_processing_runtime,
+)
 from app.db.models.document_processing import ProcessingLifecycleStatus
 from app.db.models.user import User
 from app.db.session import get_db_session
@@ -30,6 +35,7 @@ from app.processing.exceptions import (
     UnsupportedDocumentFormatError,
     _sanitize_message,
 )
+from app.processing.runtime import ProcessingRuntime
 from app.schemas.processing import (
     PaginatedProcessingExecutionResponse,
     ProcessingErrorResponse,
@@ -55,6 +61,7 @@ from app.services.processing_orchestrator import (
     ResultValidationError,
     StorageAccessOrchestrationError,
 )
+from app.services.processing_queue import ProcessingQueueError, ProcessingQueueService
 from app.storage.exceptions import StorageError
 
 logger = logging.getLogger(__name__)
@@ -221,6 +228,19 @@ def map_processing_exception_to_http(
             message="Document binary storage is temporarily unavailable.",
             correlation_id=correlation_id,
         )
+    if isinstance(exc, ProcessingQueueError):
+        logger.error(
+            "Processing queue failure (corr=%s, type=%s): %s",
+            correlation_id,
+            type(exc).__name__,
+            _sanitize_message(str(exc)),
+        )
+        return _http_error(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code=getattr(exc, "code", "PROCESSING_QUEUE_ERROR"),
+            message="Failed to enqueue document processing job.",
+            correlation_id=correlation_id,
+        )
     if isinstance(exc, (ProcessorExecutionError, ProcessingError, ProcessingOrchestrationError)):
         logger.error(
             "Processor execution failure (corr=%s, type=%s): %s",
@@ -309,25 +329,42 @@ async def _verify_owned_active_document(
 @router.post(
     "/{document_id}/processing",
     response_model=ProcessingExecutionResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Execute synchronous processing for an owned document",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue asynchronous processing for an owned document",
     description=(
-        "Execute the Phase 4.6 synchronous in-process processing workflow for a document owned "
-        "by the authenticated user. Delegates format detection, parser execution, and lifecycle "
-        "persistence exclusively to `ProcessingOrchestrator` using the application-owned "
-        "`ProcessingRuntime`.\n\n"
-        "**Execution & Duplicate Semantics:**\n"
-        "- Executes synchronously inline within the HTTP request (no Phase 5 worker queue yet) "
-        "and returns `200 OK` once execution completes.\n"
+        "Authenticate the caller, verify document ownership and active state, and atomically "
+        "persist a `pending` `DocumentProcessing` execution alongside a durable PostgreSQL "
+        "`ProcessingJob` via `ProcessingQueueService`. Returns `202 Accepted` immediately after "
+        "database commit without executing format parsing inside the HTTP request.\n\n"
+        "**Asynchronous Polling & Duplicate Semantics:**\n"
+        "- Poll the URL returned in the HTTP `Location` header "
+        "(`GET /api/v1/documents/{document_id}/processing/{execution_id}`) to observe lifecycle "
+        "progress (`pending` -> `running` -> `succeeded` / `failed` / `cancelled`).\n"
+        "- Once status becomes `succeeded`, fetch extracted output from "
+        "`GET /api/v1/documents/{document_id}/processing/{execution_id}/result`.\n"
         "- Calling this endpoint repeatedly or concurrently creates a new independent "
-        "`DocumentProcessing` attempt appended to the document's history.\n"
-        "- If the client cancels/disconnects mid-request, `ProcessingOrchestrator` persists a "
-        "`cancelled` execution state cleanly."
+        "`DocumentProcessing` attempt and queued job appended to the document's history."
     ),
     responses={
-        status.HTTP_200_OK: {
-            "description": "Synchronous processing completed and execution metadata persisted.",
+        status.HTTP_202_ACCEPTED: {
+            "description": (
+                "Processing execution and durable queue job committed; poll `Location` header "
+                "for lifecycle updates."
+            ),
             "model": ProcessingExecutionResponse,
+            "headers": {
+                "Location": {
+                    "description": (
+                        "Polling endpoint URL for this execution "
+                        "(`/api/v1/documents/{document_id}/processing/{execution_id}`)"
+                    ),
+                    "schema": {"type": "string"},
+                },
+                "X-Correlation-ID": {
+                    "description": "Request correlation identifier",
+                    "schema": {"type": "string"},
+                },
+            },
         },
         status.HTTP_401_UNAUTHORIZED: {
             "description": "Not authenticated or invalid Bearer token.",
@@ -345,32 +382,17 @@ async def _verify_owned_active_document(
             "model": ProcessingErrorResponse,
         },
         status.HTTP_422_UNPROCESSABLE_CONTENT: {
-            "description": (
-                "Invalid document UUID or document rejected (encrypted, corrupted, invalid "
-                "input, or resource/page/pixel limits exceeded)."
-            ),
-            "model": ProcessingErrorResponse,
-        },
-        status.HTTP_429_TOO_MANY_REQUESTS: {
-            "description": (
-                "In-process orchestration or parser queue capacity temporarily exhausted. "
-                "Check `Retry-After` header."
-            ),
+            "description": "Invalid document UUID or unexpected client request parameters.",
             "model": ProcessingErrorResponse,
         },
         status.HTTP_500_INTERNAL_SERVER_ERROR: {
-            "description": "Internal storage, engine, or database persistence failure.",
+            "description": "Durable queue or database persistence failure.",
             "model": ProcessingErrorResponse,
         },
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "description": (
-                "Processing runtime or storage service unavailable/shutting down. "
-                "Check `Retry-After` header."
+                "Processing runtime unavailable or shutting down. Check `Retry-After` header."
             ),
-            "model": ProcessingErrorResponse,
-        },
-        status.HTTP_504_GATEWAY_TIMEOUT: {
-            "description": "Processing execution exceeded configured timeout threshold.",
             "model": ProcessingErrorResponse,
         },
     },
@@ -386,7 +408,8 @@ async def start_document_processing_endpoint(
     response: Response,
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    orchestrator: Annotated[ProcessingOrchestrator, Depends(get_processing_orchestrator)],
+    runtime: Annotated[ProcessingRuntime, Depends(get_processing_runtime)],
+    queue_service: Annotated[ProcessingQueueService, Depends(get_processing_queue_service)],
     _payload: Annotated[
         ProcessingTriggerRequest | None,
         Body(
@@ -397,7 +420,7 @@ async def start_document_processing_endpoint(
         ),
     ] = None,
 ) -> ProcessingExecutionResponse:
-    """Authenticate caller, verify ownership, and run synchronous ProcessingOrchestrator."""
+    """Authenticate caller, verify ownership, and atomically enqueue a durable processing job."""
     correlation_id = secrets.token_hex(16)
     await _verify_owned_active_document(
         session,
@@ -407,19 +430,23 @@ async def start_document_processing_endpoint(
     )
 
     try:
-        outcome = await orchestrator.process_document(
+        submission = await queue_service.submit_document_job(
             document_id,
-            correlation_id=correlation_id,
+            registry=runtime.registry,
         )
     except HTTPException:
         raise
     except Exception as exc:
         raise map_processing_exception_to_http(exc, correlation_id=correlation_id) from exc
 
-    response.headers["X-Correlation-ID"] = outcome.correlation_id
+    execution = submission.execution
+    response.headers["X-Correlation-ID"] = correlation_id
+    response.headers["Location"] = (
+        f"/api/v1/documents/{execution.document_id}/processing/{execution.id}"
+    )
     return ProcessingExecutionResponse.from_execution(
-        outcome.execution,
-        correlation_id=outcome.correlation_id,
+        execution,
+        correlation_id=correlation_id,
     )
 
 

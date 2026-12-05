@@ -123,9 +123,9 @@ OPENAPI_TAGS = [
     {
         "name": "Processing",
         "description": (
-            "Synchronous in-process document processing orchestration, execution history tracking, "
-            "and validated metadata/text result retrieval (Phase 4.6). Enforces document ownership "
-            "and bounded runtime concurrency."
+            "Asynchronous durable document processing dispatch (202 Accepted via PostgreSQL "
+            "job queue), execution lifecycle polling, and validated metadata/text result retrieval "
+            "(Phase 5.2). Enforces document ownership, isolation, and anti-IDOR protection."
         ),
     },
     {
@@ -148,7 +148,8 @@ authentication, and session management.
 * **Email Verification & Password Reset:** High-entropy single-use tokens with URL hash fragments.
 * **Anti-Enumeration Protection:** Uniform status codes and constant-time dummy hashing.
 * **Zero Secret Leakage:** Strict Pydantic response filtering preventing credential leaks.
-* **Synchronous Processing API (Phase 4.6):** Owner-scoped PDF/image execution and result API.
+* **Asynchronous Processing API (Phase 5.2):** Owner-scoped durable queue dispatch (`202`),
+  polling, and PDF/image result retrieval executed by isolated background workers.
 """
 
 

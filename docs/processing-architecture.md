@@ -534,12 +534,28 @@ Phase 5.1 implements a PostgreSQL-native durable queue and independent OS worker
 - **Queue Storage (`ProcessingJob`, migration `0015_durable_processing_jobs`)**: Stores job delivery state (`queued`, `claimed`, `retry_scheduled`, `completed`, `dead`), attempt bounds, `available_at` backoff scheduling, `worker_id`, `claim_token`, monotonically increasing `fencing_token`, lease expiration timestamps, and diagnostic error summaries alongside partial indexes for `SKIP LOCKED` claims and stale-lease recovery. Database triggers enforce valid transitions, strictly advancing fencing tokens on claim, and terminal immutability (permitting only optional `admin_note` triage).
 - **Atomic Claim & At-Least-Once Execution (`ProcessingQueueService`, `ProcessingOrchestrator.process_existing_execution`)**: Multiple workers claim disjoint due jobs concurrently via `SELECT ... FOR UPDATE OF processing_jobs SKIP LOCKED`, hold zero database locks during storage streaming and thread parsing, renew leases via background asyncio heartbeats checking `(claim_token, fencing_token)`, and persist `DocumentProcessing -> succeeded` alongside `ProcessingJob -> completed` inside one canonical lock-ordered transaction (`Document -> DocumentProcessing -> ProcessingJob`).
 - **Worker Process & Shutdown (`app/workers/`)**: Dedicated `python -m app.workers` processes initialize isolated `StorageBackend`, `ProcessingRuntime`, database pool, polling/backpressure loop, stale-lease recovery loop, startup temp-file scavenging (with PID-scoped spillover manifests validated strictly within temp root), and `SIGINT`/`SIGTERM` multi-stage drain and safe job release. See [docs/worker-operations.md](file:///c:/docker/OCR/docs/worker-operations.md) for deployment and tuning details.
-- **Phase 5.1 -> Phase 5.2 API Boundary**: `POST /api/v1/documents/{document_id}/processing` intentionally remains synchronous `200 OK` in Phase 5.1. Phase 5.2 will perform JWT authentication and document ownership verification in the FastAPI layer and call `ProcessingQueueService.submit_document_job()` to enqueue queued jobs atomically for `202 Accepted` dispatch without exposing internal `claim_token` or `fencing_token` fields externally.
+- **Phase 5.1 -> Phase 5.2 API Boundary**: Phase 5.1 preserved synchronous `200 OK` dispatch temporarily; Phase 5.2 migrates `POST /api/v1/documents/{document_id}/processing` to asynchronous `202 Accepted` submission.
 
 ---
 
-## 14. Deferred Work
+## 14. Asynchronous Processing API Dispatch (Phase 5.2)
 
-The following capabilities are intentionally deferred to subsequent roadmap phases:
-- **Phase 5.2+**: Migrating `POST /api/v1/documents/{document_id}/processing` to asynchronous `202 Accepted` queue dispatch and optional public queue-status extensions.
+Phase 5.2 connects the Phase 4.6 REST processing router (`app/api/v1/processing.py`) directly to the Phase 5.1 PostgreSQL queue (`ProcessingQueueService`):
+
+1. **Asynchronous Submission (`POST /api/v1/documents/{document_id}/processing` -> `202 Accepted`)**:
+   - Authenticates caller (`get_current_user`), verifies document ownership (`404` anti-IDOR) and active state (`409` on pending deletion), and rejects unexpected request body fields (`422`).
+   - Reuses the single lifespan-owned `ProcessingRuntime.registry` via `get_processing_runtime` (failing closed `503` if uninitialized/shutting down) and constructs `ProcessingQueueService` via `get_processing_queue_service`. Never starts a worker or calls `ProcessingOrchestrator` inline inside HTTP handlers.
+   - Calls `ProcessingQueueService.submit_document_job(document_id, registry=runtime.registry)`, which atomically locks `Document`, validates processor support (`415` if unsupported), creates a `pending` `DocumentProcessing` attempt + `queued` `ProcessingJob` row, and commits before returning. Occupied parser capacity on worker/API runtimes never causes `429` rejections during queueing.
+   - Returns `202 Accepted` with `ProcessingExecutionResponse` (`status="pending"`, `has_result=False`, matching `X-Correlation-ID`), sets `Location: /api/v1/documents/{document_id}/processing/{execution_id}`, and never exposes `claim_token`, `fencing_token`, `worker_id`, or storage paths. Repeated or concurrent requests enqueue distinct independent execution attempts.
+2. **Client Polling & Result Retrieval**:
+   - Poll execution state via `GET /api/v1/documents/{document_id}/processing/{execution_id}` (`Location` target) or list attempts via `GET /api/v1/documents/{document_id}/processing`.
+   - Internal queue retry states (`claimed`, `retry_scheduled`) remain hidden behind the canonical public execution lifecycle (`pending` -> `running` -> `succeeded` / `failed` / `cancelled`). While `pending` or `running` (including across transient worker retries), `GET .../result` returns `409 PROCESSING_RESULT_NOT_READY`. Failed/cancelled attempts return `409 PROCESSING_RESULT_UNAVAILABLE`; completed attempts return `ProcessingResultResponse` (`200 OK`).
+3. **Authoritative Database Clock & Skew Tolerance**:
+   - All queue scheduling, claim eligibility (`available_at`), lease expiration (`lease_expires_at`), heartbeat renewals (`last_heartbeat_at`), retry backoff scheduling, and stale-lease recovery comparisons evaluate against PostgreSQL's `clock_timestamp()` inside database transactions, paired with monotonic `time.monotonic()` worker lease deadlines anchored to DB-relative claim/renewal spans. Multi-host API and worker processes remain immune to cross-host wall-clock skew.
+
+---
+
+## 15. Deferred Work
+
+The following capabilities remain intentionally deferred:
 - **Phase 10**: AI-based document analysis and OCR pipelines (Tesseract / vision models).

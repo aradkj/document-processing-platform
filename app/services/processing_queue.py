@@ -8,8 +8,9 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -296,6 +297,14 @@ def _clamp_available_at(base: datetime, delay_seconds: float) -> datetime:
     return base + timedelta(seconds=max(0.0, delay_seconds))
 
 
+async def _get_db_now(session: AsyncSession) -> datetime:
+    """Return authoritative current UTC timestamp from PostgreSQL's server clock."""
+    db_now = cast(datetime, (await session.execute(select(func.clock_timestamp()))).scalar_one())
+    if db_now.tzinfo is None:
+        return db_now.replace(tzinfo=UTC)
+    return db_now.astimezone(UTC)
+
+
 class ProcessingQueueService:
     """PostgreSQL-native durable queue service managing job lifecycle, fencing, and recovery."""
 
@@ -346,7 +355,7 @@ class ProcessingQueueService:
                     processor_version=processor.version,
                     input_sha256=doc.sha256,
                 )
-                now = datetime.now(UTC)
+                now = await _get_db_now(session)
                 job = ProcessingJob(
                     execution_id=execution.id,
                     document_id=doc.id,
@@ -447,7 +456,7 @@ class ProcessingQueueService:
                         execution=execution, job=existing_job, created=False
                     )
 
-                now = datetime.now(UTC)
+                now = await _get_db_now(session)
                 new_id = uuid.uuid4()
                 stmt = (
                     pg_insert(ProcessingJob)
@@ -521,9 +530,6 @@ class ProcessingQueueService:
         if lease_secs <= 0:
             raise ProcessingValidationError("lease_duration_seconds must be strictly positive.")
 
-        now = datetime.now(UTC)
-        lease_expires = now + timedelta(seconds=lease_secs)
-
         async with self._session_factory() as session:
             try:
                 stmt = (
@@ -536,7 +542,7 @@ class ProcessingQueueService:
                                 ProcessingJobStatus.RETRY_SCHEDULED.value,
                             )
                         ),
-                        ProcessingJob.available_at <= now,
+                        ProcessingJob.available_at <= func.clock_timestamp(),
                         ProcessingJob.attempt_count < ProcessingJob.max_attempts,
                         Document.deletion_pending_at.is_(None),
                     )
@@ -550,6 +556,8 @@ class ProcessingQueueService:
                     await session.rollback()
                     return []
 
+                now = await _get_db_now(session)
+                lease_expires = now + timedelta(seconds=lease_secs)
                 claimed: list[ClaimedJobLease] = []
                 for job in jobs:
                     claim_token = uuid.uuid4()
@@ -604,11 +612,10 @@ class ProcessingQueueService:
         )
         if lease_secs <= 0:
             raise ProcessingValidationError("lease_duration_seconds must be strictly positive.")
-        now = datetime.now(UTC)
-        new_expiry = now + timedelta(seconds=lease_secs)
 
         async with self._session_factory() as session:
             try:
+                lease_delta = timedelta(seconds=lease_secs)
                 stmt = (
                     update(ProcessingJob)
                     .where(
@@ -619,17 +626,20 @@ class ProcessingQueueService:
                         ProcessingJob.fencing_token == fencing_token,
                     )
                     .values(
-                        lease_expires_at=new_expiry,
-                        last_heartbeat_at=now,
-                        updated_at=now,
+                        lease_expires_at=func.clock_timestamp() + lease_delta,
+                        last_heartbeat_at=func.clock_timestamp(),
+                        updated_at=func.clock_timestamp(),
                     )
+                    .returning(ProcessingJob.lease_expires_at)
                 )
                 result = await session.execute(stmt)
+                new_expiry = result.scalar_one_or_none()
                 await session.commit()
-                rowcount = getattr(result, "rowcount", 0) or 0
-                if rowcount != 1:
+                if new_expiry is None:
                     return None
-                return new_expiry
+                if new_expiry.tzinfo is None:
+                    return new_expiry.replace(tzinfo=UTC)
+                return new_expiry.astimezone(UTC)
             except Exception:
                 await session.rollback()
                 raise
@@ -668,7 +678,7 @@ class ProcessingQueueService:
                 f"actual_fence={job.fencing_token})."
             )
 
-        now = datetime.now(UTC)
+        now = await _get_db_now(session)
         job.status = ProcessingJobStatus.COMPLETED.value
         job.completed_at = now
         job.lease_expires_at = None
@@ -788,7 +798,7 @@ class ProcessingQueueService:
                         f"(expected_fence={fencing_token}, actual_fence={job.fencing_token})."
                     )
 
-                now = datetime.now(UTC)
+                now = await _get_db_now(session)
                 clean_code = _normalize_error_code(disposition.error_code)
                 clean_msg = _sanitize_message(disposition.error_message)
 
@@ -931,7 +941,6 @@ class ProcessingQueueService:
         )
         if limit < 1:
             raise ProcessingValidationError("batch_size must be at least 1.")
-        now = datetime.now(UTC)
 
         # Phase A: Collect expired claimed job identifiers and deletion-orphaned runnable jobs
         async with self._session_factory() as read_session:
@@ -944,7 +953,7 @@ class ProcessingQueueService:
                     )
                     .where(
                         ProcessingJob.status == ProcessingJobStatus.CLAIMED.value,
-                        ProcessingJob.lease_expires_at <= now,
+                        ProcessingJob.lease_expires_at <= func.clock_timestamp(),
                     )
                     .order_by(ProcessingJob.lease_expires_at.asc())
                     .limit(limit)
@@ -985,7 +994,6 @@ class ProcessingQueueService:
                 job_id=job_id,
                 document_id=doc_id,
                 execution_id=exec_id,
-                check_expiry_at=datetime.now(UTC),
             )
             if outcome == "rescheduled":
                 rescheduled += 1
@@ -1031,7 +1039,7 @@ class ProcessingQueueService:
         job_id: uuid.UUID,
         document_id: uuid.UUID,
         execution_id: uuid.UUID,
-        check_expiry_at: datetime,
+        check_expiry_at: datetime | None = None,
     ) -> str | None:
         async with self._session_factory() as session:
             try:
@@ -1060,12 +1068,13 @@ class ProcessingQueueService:
                 if job.status != ProcessingJobStatus.CLAIMED.value:
                     await session.rollback()
                     return None
-                if job.lease_expires_at is None or job.lease_expires_at > check_expiry_at:
+
+                now = await _get_db_now(session)
+                expiry_threshold = check_expiry_at if check_expiry_at is not None else now
+                if job.lease_expires_at is None or job.lease_expires_at > expiry_threshold:
                     # Renewed or reclaimed concurrently by another healthy worker/recovery loop
                     await session.rollback()
                     return None
-
-                now = datetime.now(UTC)
 
                 # Crash after result persistence but before queue completion -> reconcile cleanly
                 if (
@@ -1217,7 +1226,7 @@ class ProcessingQueueService:
                     await session.rollback()
                     return None
 
-                now = datetime.now(UTC)
+                now = await _get_db_now(session)
                 if execution is not None and execution.status in (
                     ProcessingLifecycleStatus.PENDING.value,
                     ProcessingLifecycleStatus.RUNNING.value,

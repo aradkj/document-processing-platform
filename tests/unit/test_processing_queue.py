@@ -879,3 +879,167 @@ async def test_run_worker_forever_handles_preinit_and_repeated_stop_signals(
             )
         finally:
             clear_settings_cache()
+
+
+@pytest.mark.asyncio
+async def test_worker_runner_heartbeat_survives_host_clock_skew_against_db_timestamps() -> None:
+    """Verify worker heartbeat tracks DB-relative span despite -600s DB-vs-host skew."""
+    import app.workers.runner as runner_mod
+
+    assert not hasattr(runner_mod, "datetime")
+    db_now = datetime.now(UTC) - timedelta(seconds=600)
+    lease = ClaimedJobLease(
+        job_id=uuid.uuid4(),
+        execution_id=uuid.uuid4(),
+        document_id=uuid.uuid4(),
+        attempt_count=1,
+        max_attempts=3,
+        claim_token=uuid.uuid4(),
+        fencing_token=1,
+        worker_id="w-skew",
+        claimed_at=db_now,
+        lease_expires_at=db_now + timedelta(seconds=1.0),
+    )
+
+    class SkewStubQueue:
+        def __init__(self) -> None:
+            self.hb_calls = 0
+            self.claimed = False
+            self.completed = False
+
+        async def claim_next_jobs(self, **_: Any) -> list[ClaimedJobLease]:
+            if self.claimed:
+                return []
+            self.claimed = True
+            return [lease]
+
+        async def renew_lease(self, **_: Any) -> datetime:
+            self.hb_calls += 1
+            if self.hb_calls == 1:
+                # Transient DB error right away while host clock is +600s ahead of db_now
+                raise OperationalError("UPDATE", {}, Exception("Transient hiccup"))
+            return db_now + timedelta(seconds=5.0)
+
+        async def mark_claimed_completed_in_session(self, *_: Any, **__: Any) -> None:
+            self.completed = True
+
+        async def handle_claimed_failure(self, **_: Any) -> Any:
+            raise AssertionError("Skewed host clock must not falsely fail healthy job.")
+
+        async def recover_stale_leases(self, **_: Any) -> Any:
+            return None
+
+    done_ev = asyncio.Event()
+
+    class SkewOrch:
+        async def process_existing_execution(
+            self,
+            *_: Any,
+            on_before_commit_completion: Any = None,
+            **__: Any,
+        ) -> None:
+            await asyncio.sleep(0.15)
+            if on_before_commit_completion is not None:
+                await on_before_commit_completion(None, None)
+            done_ev.set()
+
+    queue = SkewStubQueue()
+    runner = ProcessingWorkerRunner(
+        config=WorkerConfig(
+            worker_id="w-skew",
+            concurrency=1,
+            poll_interval_seconds=0.03,
+            lease_duration_seconds=1.0,
+            heartbeat_interval_seconds=0.04,
+            stale_recovery_interval_seconds=1.0,
+        ),
+        queue_service=queue,  # type: ignore[arg-type]
+        orchestrator=SkewOrch(),  # type: ignore[arg-type]
+    )
+
+    run_task = asyncio.create_task(runner.run())
+    await asyncio.wait_for(done_ev.wait(), timeout=3.0)
+    runner.request_shutdown()
+    await asyncio.wait_for(run_task, timeout=3.0)
+
+    assert queue.hb_calls >= 1
+    assert queue.completed is True
+    assert runner.stats["lease_lost"] == 0
+    assert runner.stats["succeeded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_runner_deadline_ignores_mid_job_ntp_backward_wall_jump() -> None:
+    """Verify backward wall-clock jump after claim cannot extend local lease deadline."""
+    db_now = datetime.now(UTC)
+    lease = ClaimedJobLease(
+        job_id=uuid.uuid4(),
+        execution_id=uuid.uuid4(),
+        document_id=uuid.uuid4(),
+        attempt_count=1,
+        max_attempts=3,
+        claim_token=uuid.uuid4(),
+        fencing_token=1,
+        worker_id="w-ntp-step",
+        claimed_at=db_now,
+        lease_expires_at=db_now + timedelta(seconds=0.18),
+    )
+
+    class NtpStepQueue:
+        def __init__(self) -> None:
+            self.hb_calls = 0
+            self.claimed = False
+
+        async def claim_next_jobs(self, **_: Any) -> list[ClaimedJobLease]:
+            if self.claimed:
+                return []
+            self.claimed = True
+            return [lease]
+
+        async def renew_lease(self, **_: Any) -> datetime:
+            self.hb_calls += 1
+            if self.hb_calls == 1:
+                # DB grants 0.16s from db_now (+0.04s elapsed)
+                return db_now + timedelta(seconds=0.16)
+            raise OperationalError("UPDATE", {}, Exception("DB unreachable after NTP step"))
+
+        async def handle_claimed_failure(self, **_: Any) -> Any:
+            raise AssertionError("Expired unrenewed lease must abort via lease_lost, not fail.")
+
+        async def release_job_on_shutdown(self, **_: Any) -> None:
+            return None
+
+        async def recover_stale_leases(self, **_: Any) -> Any:
+            return None
+
+    cancelled_ev = asyncio.Event()
+
+    class HangingOrch:
+        async def process_existing_execution(self, *_: Any, **__: Any) -> None:
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                cancelled_ev.set()
+                raise
+
+    queue = NtpStepQueue()
+    runner = ProcessingWorkerRunner(
+        config=WorkerConfig(
+            worker_id="w-ntp-step",
+            concurrency=1,
+            poll_interval_seconds=0.02,
+            lease_duration_seconds=0.16,
+            heartbeat_interval_seconds=0.04,
+            stale_recovery_interval_seconds=1.0,
+        ),
+        queue_service=queue,  # type: ignore[arg-type]
+        orchestrator=HangingOrch(),  # type: ignore[arg-type]
+    )
+
+    # Even if wall clock were stepped -120s, runner aborts strictly within ~0.16s DB span
+    run_task = asyncio.create_task(runner.run())
+    await asyncio.wait_for(cancelled_ev.wait(), timeout=2.0)
+    runner.request_shutdown()
+    await asyncio.wait_for(run_task, timeout=2.0)
+    assert runner.stats["lease_lost"] == 1
+    assert queue.hb_calls >= 2

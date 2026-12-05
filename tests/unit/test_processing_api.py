@@ -22,9 +22,11 @@ from app.api.deps import (
     get_current_user,
     get_db_session_factory,
     get_processing_orchestrator,
+    get_processing_queue_service,
 )
 from app.db.models.document import Document
 from app.db.models.document_processing import DocumentProcessing, ProcessingLifecycleStatus
+from app.db.models.processing_job import ProcessingJob, ProcessingJobStatus
 from app.db.models.user import User
 from app.db.session import get_db_session
 from app.main import create_application, lifespan
@@ -49,7 +51,6 @@ from app.services.processing_lifecycle import (
     ProcessingExecutionNotFoundError,
 )
 from app.services.processing_orchestrator import (
-    OrchestrationOutcome,
     ProcessingOrchestrator,
     ProcessingResultNotFoundError,
     ProcessingResultNotReadyError,
@@ -57,6 +58,11 @@ from app.services.processing_orchestrator import (
     ResultPersistenceError,
     ResultValidationError,
     StorageAccessOrchestrationError,
+)
+from app.services.processing_queue import (
+    ProcessingJobSubmission,
+    ProcessingQueueError,
+    ProcessingQueueService,
 )
 from app.storage import get_storage
 from app.storage.local import LocalStorage
@@ -133,17 +139,20 @@ def _make_exec(
 
 
 class InMemoryAPITestHarness:
-    """Isolated API harness mapping per-document ownership and stubbed orchestrator calls."""
+    """Isolated API harness mapping ownership, stubbed queue dispatch, and stubbed queries."""
 
     def __init__(self, current_user: User) -> None:
         self.current_user = current_user
         self.docs: dict[uuid.UUID, Document] = {}
         self.executions: dict[uuid.UUID, DocumentProcessing] = {}
-        self.outcomes: dict[uuid.UUID, OrchestrationOutcome] = {}
+        self.jobs: dict[uuid.UUID, ProcessingJob] = {}
+        self.submit_error: Exception | None = None
         self.process_error: Exception | None = None
         self.list_error: Exception | None = None
         self.get_error: Exception | None = None
         self.result_error: Exception | None = None
+        self.submit_calls: list[tuple[uuid.UUID, Any]] = []
+        self.orchestrator_process_calls: int = 0
         self.runtime = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=2)
         self.session_closed = False
 
@@ -154,6 +163,28 @@ class InMemoryAPITestHarness:
     def add_exec(self, execution: DocumentProcessing) -> DocumentProcessing:
         self.executions[execution.id] = execution
         return execution
+
+    def mark_execution_succeeded(self, execution_id: uuid.UUID) -> DocumentProcessing:
+        """Simulate background worker completing a queued execution in memory."""
+        ex = self.executions[execution_id]
+        res_obj = ProcessingResult(
+            processor_name=ex.processor_name,
+            processor_version=ex.processor_version,
+            status=ProcessingStatus.SUCCESS,
+            metadata={"page_count": 1, "format": ex.processor_name},
+            extracted_text=("Extracted PDF text" if ex.processor_name == "pdf_processor" else None),
+            pages=[PageResult(page_number=1, extracted_text="Page 1", width=72, height=72)],
+            warnings=[],
+            statistics={"elapsed_ms": 4},
+        )
+        now = datetime.now(UTC)
+        ex.status = ProcessingLifecycleStatus.SUCCEEDED.value
+        ex.result_schema_version = res_obj.schema_version
+        ex.result = res_obj.to_dict()
+        ex.started_at = now
+        ex.finished_at = now
+        ex.updated_at = now
+        return ex
 
     def make_app(self) -> Any:
         harness = self
@@ -187,37 +218,67 @@ class InMemoryAPITestHarness:
         async def _dep_session() -> Any:
             yield FakeSession()
 
+        class StubQueueService:
+            async def submit_document_job(
+                self,
+                document_id: uuid.UUID,
+                *,
+                registry: Any,
+                max_attempts: int | None = None,
+            ) -> ProcessingJobSubmission:
+                _ = max_attempts
+                harness.submit_calls.append((document_id, registry))
+                if harness.submit_error is not None:
+                    raise harness.submit_error
+                if harness.process_error is not None:
+                    raise harness.process_error
+                doc = harness.docs.get(document_id)
+                if doc is None:
+                    raise DocumentNotFoundError(f"Document '{document_id}' not found.")
+                if doc.deletion_pending_at is not None:
+                    raise DocumentPendingDeletionError(
+                        f"Cannot enqueue processing for document '{document_id}'."
+                    )
+                processor = registry.get_processor_for_format(doc.content_type)
+                ex = _make_exec(doc, exec_status=ProcessingLifecycleStatus.PENDING)
+                ex.processor_name = processor.name
+                ex.processor_version = processor.version
+                harness.executions[ex.id] = ex
+                now = datetime.now(UTC)
+                job = ProcessingJob(
+                    id=uuid.uuid4(),
+                    execution_id=ex.id,
+                    document_id=doc.id,
+                    status=ProcessingJobStatus.QUEUED.value,
+                    attempt_count=0,
+                    max_attempts=3,
+                    available_at=now,
+                    worker_id=None,
+                    claim_token=uuid.uuid4(),
+                    fencing_token=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+                harness.jobs[job.id] = job
+                return ProcessingJobSubmission(execution=ex, job=job, created=True)
+
         class StubOrchestrator:
             async def process_document(
                 self,
                 document_id: uuid.UUID,
                 *,
                 correlation_id: str | None = None,
-            ) -> OrchestrationOutcome:
-                if harness.process_error is not None:
-                    raise harness.process_error
-                doc = harness.docs[document_id]
-                corr = correlation_id or secrets.token_hex(16)
-                res_obj = ProcessingResult(
-                    processor_name=(
-                        "image_processor"
-                        if doc.content_type.startswith("image/")
-                        else "pdf_processor"
-                    ),
-                    processor_version="1.0.0",
-                    status=ProcessingStatus.SUCCESS,
-                    metadata={"page_count": 1, "format": doc.content_type},
-                    extracted_text=(
-                        "Extracted PDF text" if doc.content_type == "application/pdf" else None
-                    ),
-                    pages=[PageResult(page_number=1, extracted_text="Page 1", width=72, height=72)],
-                    warnings=[],
-                    statistics={"elapsed_ms": 4},
+            ) -> Any:
+                harness.orchestrator_process_calls += 1
+                raise AssertionError(
+                    "HTTP POST /processing must never execute ProcessingOrchestrator synchronously."
                 )
-                ex = _make_exec(doc, result_payload=res_obj.to_dict())
-                ex.processor_name = res_obj.processor_name
-                harness.executions[ex.id] = ex
-                return OrchestrationOutcome(execution=ex, result=res_obj, correlation_id=corr)
+
+            async def process_existing_execution(self, *_: Any, **__: Any) -> Any:
+                harness.orchestrator_process_calls += 1
+                raise AssertionError(
+                    "HTTP POST /processing must never execute process_existing_execution inline."
+                )
 
             async def list_document_executions(
                 self,
@@ -273,6 +334,7 @@ class InMemoryAPITestHarness:
 
         app.dependency_overrides[get_current_user] = lambda: harness.current_user
         app.dependency_overrides[get_db_session] = _dep_session
+        app.dependency_overrides[get_processing_queue_service] = lambda: StubQueueService()
         app.dependency_overrides[get_processing_orchestrator] = lambda: StubOrchestrator()
         return app
 
@@ -301,7 +363,7 @@ async def test_api_unauthenticated_requests_rejected_401() -> None:
 
 @pytest.mark.asyncio
 async def test_api_success_pdf_image_history_detail_and_result_retrieval() -> None:
-    """Verify PDF/image execution, history filtering/pagination, detail, and result retrieval."""
+    """Verify async 202 dispatch, Location header, polling detail, history, and result."""
     user = _make_user()
     harness = InMemoryAPITestHarness(user)
     pdf_doc = harness.add_doc(_make_doc(user, content_type="application/pdf", filename="a.pdf"))
@@ -311,25 +373,45 @@ async def test_api_success_pdf_image_history_detail_and_result_retrieval() -> No
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            # 1. Start PDF processing
+            # 1. Enqueue PDF processing -> 202 Accepted (never runs orchestrator synchronously)
             r_pdf = await client.post(f"/api/v1/documents/{pdf_doc.id}/processing")
-            assert r_pdf.status_code == status.HTTP_200_OK
+            assert r_pdf.status_code == status.HTTP_202_ACCEPTED
             assert harness.session_closed is True
+            assert harness.orchestrator_process_calls == 0
             body_pdf = r_pdf.json()
             assert body_pdf["document_id"] == str(pdf_doc.id)
             assert body_pdf["processor_name"] == "pdf_processor"
-            assert body_pdf["status"] == "succeeded"
-            assert body_pdf["has_result"] is True
+            assert body_pdf["processor_version"] == "1.0.0"
+            assert body_pdf["status"] == "pending"
+            assert body_pdf["has_result"] is False
+            assert body_pdf["started_at"] is None
+            assert body_pdf["finished_at"] is None
             assert body_pdf["correlation_id"] == r_pdf.headers["X-Correlation-ID"]
+            assert (
+                r_pdf.headers["Location"]
+                == f"/api/v1/documents/{pdf_doc.id}/processing/{body_pdf['id']}"
+            )
             assert "storage_key" not in body_pdf
+            assert "claim_token" not in body_pdf
+            assert "fencing_token" not in body_pdf
+            assert "worker_id" not in body_pdf
             assert pdf_doc.storage_key not in r_pdf.text
 
-            # 2. Start PNG processing
-            r_img = await client.post(f"/api/v1/documents/{img_doc.id}/processing")
-            assert r_img.status_code == status.HTTP_200_OK
-            assert r_img.json()["processor_name"] == "image_processor"
+            # Registry passed directly from app-owned ProcessingRuntime
+            assert harness.submit_calls[-1] == (pdf_doc.id, harness.runtime.registry)
 
-            # 3. Duplicate execution creates second history attempt
+            # Result endpoint returns 409 NOT_READY while pending
+            r_not_ready = await client.get(f"{r_pdf.headers['Location']}/result")
+            assert r_not_ready.status_code == status.HTTP_409_CONFLICT
+            assert r_not_ready.json()["detail"]["code"] == "PROCESSING_RESULT_NOT_READY"
+
+            # 2. Enqueue PNG processing -> 202 Accepted
+            r_img = await client.post(f"/api/v1/documents/{img_doc.id}/processing")
+            assert r_img.status_code == status.HTTP_202_ACCEPTED
+            assert r_img.json()["processor_name"] == "image_processor"
+            assert r_img.json()["status"] == "pending"
+
+            # 3. Duplicate submission creates second independent attempt + queued job
             failed_old = harness.add_exec(
                 _make_exec(
                     pdf_doc,
@@ -339,10 +421,21 @@ async def test_api_success_pdf_image_history_detail_and_result_retrieval() -> No
                 )
             )
             r_pdf_2 = await client.post(f"/api/v1/documents/{pdf_doc.id}/processing")
-            assert r_pdf_2.status_code == status.HTTP_200_OK
+            assert r_pdf_2.status_code == status.HTTP_202_ACCEPTED
             assert r_pdf_2.json()["id"] != body_pdf["id"]
 
-            # 4. List processing history + status filter + pagination
+            # 4. Simulate worker completing first PDF execution, then poll detail & result
+            exec_id = uuid.UUID(body_pdf["id"])
+            harness.mark_execution_succeeded(exec_id)
+
+            r_detail = await client.get(r_pdf.headers["Location"])
+            assert r_detail.status_code == status.HTTP_200_OK
+            assert r_detail.json()["id"] == str(exec_id)
+            assert r_detail.json()["status"] == "succeeded"
+            assert r_detail.json()["has_result"] is True
+            assert "result" not in r_detail.json()
+
+            # 5. List processing history + status filter + pagination
             r_list = await client.get(f"/api/v1/documents/{pdf_doc.id}/processing?limit=2&offset=0")
             assert r_list.status_code == status.HTTP_200_OK
             list_data = r_list.json()
@@ -358,25 +451,20 @@ async def test_api_success_pdf_image_history_detail_and_result_retrieval() -> No
             assert f_items[0]["id"] == str(failed_old.id)
             assert "C:\\secret" not in (f_items[0]["error_message"] or "")
 
-            # 5. Empty history
+            # 6. Empty history
             r_empty = await client.get(f"/api/v1/documents/{empty_doc.id}/processing")
             assert r_empty.status_code == status.HTTP_200_OK
             assert r_empty.json() == {"items": [], "total": 0, "limit": 20, "offset": 0}
 
-            # 6. Execution detail & result retrieval
-            exec_id = body_pdf["id"]
-            r_detail = await client.get(f"/api/v1/documents/{pdf_doc.id}/processing/{exec_id}")
-            assert r_detail.status_code == status.HTTP_200_OK
-            assert r_detail.json()["id"] == exec_id
-            assert "result" not in r_detail.json()
-
+            # 7. Result retrieval after worker completion
             r_res = await client.get(f"/api/v1/documents/{pdf_doc.id}/processing/{exec_id}/result")
             assert r_res.status_code == status.HTTP_200_OK
             res_body = r_res.json()
-            assert res_body["execution_id"] == exec_id
+            assert res_body["execution_id"] == str(exec_id)
             assert res_body["extracted_text"] == "Extracted PDF text"
             assert res_body["pages"][0]["page_number"] == 1
             assert pdf_doc.storage_key not in r_res.text
+            assert harness.orchestrator_process_calls == 0
     finally:
         await harness.runtime.shutdown()
 
@@ -567,6 +655,14 @@ async def test_api_validation_and_result_state_edge_cases() -> None:
         (lambda: OrchestrationShutdownError("shutting down"), 503, "ORCHESTRATION_SHUTDOWN", True),
         (lambda: ProcessorTimeoutError("timed out"), 504, "PROCESSOR_TIMEOUT", False),
         (
+            lambda: ProcessingQueueError(
+                r"queue insert failed at /tmp/foo postgresql://u:secretpass@db/d"
+            ),
+            500,
+            "PROCESSING_QUEUE_ERROR",
+            False,
+        ),
+        (
             lambda: ProcessorExecutionError(r"boom C:\internal\secret_path"),
             500,
             "PROCESSOR_EXECUTION_ERROR",
@@ -627,8 +723,18 @@ async def test_api_centralized_error_mapping_and_leak_prevention(
             if requires_retry_after:
                 assert "Retry-After" in resp.headers
 
+            # Also verify identical centralized mapping on GET result path
+            harness.submit_error = None
+            harness.process_error = None
+            harness.result_error = exc_factory()
+            resp_get = await client.get(
+                f"/api/v1/documents/{doc.id}/processing/{uuid.uuid4()}/result"
+            )
+            assert resp_get.status_code == expected_status
+            assert resp_get.json()["detail"]["code"] == expected_code
+
             # Strict leak prevention across every response
-            text = resp.text
+            text = resp.text + "\n" + resp_get.text
             for sensitive in (
                 "C:\\secret",
                 "C:\\internal",
@@ -679,7 +785,7 @@ async def test_api_unavailable_runtime_or_storage_returns_503() -> None:
     finally:
         await rt.shutdown()
 
-    # 3. Unavailable storage
+    # 3. Unavailable storage fails closed on orchestrator-backed query routes
     rt2 = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=1)
     app_no_st = create_application()
     app_no_st.dependency_overrides[get_current_user] = lambda: user
@@ -689,7 +795,7 @@ async def test_api_unavailable_runtime_or_storage_returns_503() -> None:
         async with AsyncClient(
             transport=ASGITransport(app=app_no_st), base_url="http://test"
         ) as client:
-            r3 = await client.post(f"/api/v1/documents/{doc.id}/processing")
+            r3 = await client.get(f"/api/v1/documents/{doc.id}/processing")
             assert r3.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
             assert r3.json()["detail"]["code"] == "STORAGE_UNAVAILABLE"
     finally:
@@ -697,10 +803,10 @@ async def test_api_unavailable_runtime_or_storage_returns_503() -> None:
 
 
 @pytest.mark.asyncio
-async def test_api_di_uses_app_lifespan_runtime_and_handles_disconnect_cancellation(
+async def test_api_di_uses_app_lifespan_runtime_queue_and_no_sync_orchestrator(
     tmp_path: Any,
 ) -> None:
-    """Verify API routes reuse lifespan runtime, do not duplicate logic, and propagate cancel."""
+    """Verify POST uses lifespan runtime registry + queue service and never runs orchestrator."""
     pdf_buf = io.BytesIO()
     writer = PdfWriter()
     writer.add_blank_page(72, 72)
@@ -716,7 +822,7 @@ async def test_api_di_uses_app_lifespan_runtime_and_handles_disconnect_cancellat
         id=uuid.uuid4(),
         user_id=user.id,
         storage_key=secrets.token_hex(16),
-        original_filename="cancel.pdf",
+        original_filename="async_di.pdf",
         content_type="application/pdf",
         size_bytes=len(pdf_bytes),
         sha256=hashlib.sha256(pdf_bytes).hexdigest(),
@@ -727,8 +833,8 @@ async def test_api_di_uses_app_lifespan_runtime_and_handles_disconnect_cancellat
     await storage.save(io.BytesIO(pdf_bytes), storage_key=doc.storage_key)
 
     app = create_application()
-    seen_runtimes: list[ProcessingRuntime] = []
-    entered_orchestrator = asyncio.Event()
+    seen_registries: list[Any] = []
+    entered_submit = asyncio.Event()
 
     with patch(
         "app.core.config.get_settings",
@@ -756,45 +862,111 @@ async def test_api_di_uses_app_lifespan_runtime_and_handles_disconnect_cancellat
                 def __call__(self) -> Any:
                     return FakeSession()
 
-            orig_orchestrator_factory = get_processing_orchestrator
+            orig_q_factory = get_processing_queue_service
+            created_queues: list[ProcessingQueueService] = []
 
-            def _wrapped_orch_dep() -> ProcessingOrchestrator:
-                orch = orig_orchestrator_factory(
-                    runtime=rt,
-                    storage=storage,
-                    session_factory=FakeSessionFactory(),  # type: ignore[arg-type]
-                )
-                seen_runtimes.append(rt)
+            def _wrapped_q_dep() -> ProcessingQueueService:
+                q = orig_q_factory(session_factory=FakeSessionFactory())  # type: ignore[arg-type]
+                created_queues.append(q)
 
-                async def _slow_process(
-                    doc_id: uuid.UUID, *, correlation_id: str | None = None
-                ) -> OrchestrationOutcome:
-                    async with rt.acquire_orchestration_slot():
-                        entered_orchestrator.set()
-                        await asyncio.Future()
-                        raise AssertionError("unreachable")
+                async def _slow_submit(
+                    doc_id: uuid.UUID, *, registry: Any, max_attempts: int | None = None
+                ) -> ProcessingJobSubmission:
+                    _ = doc_id, max_attempts
+                    seen_registries.append(registry)
+                    entered_submit.set()
+                    await asyncio.Future()
+                    raise AssertionError("unreachable")
 
-                patch.object(orch, "process_document", side_effect=_slow_process).start()
-                return orch
+                patch.object(q, "submit_document_job", side_effect=_slow_submit).start()
+                return q
 
             app.dependency_overrides[get_current_user] = lambda: user
             app.dependency_overrides[get_db_session] = _dep_session
             app.dependency_overrides[get_storage] = lambda: storage
             app.dependency_overrides[get_db_session_factory] = lambda: FakeSessionFactory()
-            app.dependency_overrides[get_processing_orchestrator] = _wrapped_orch_dep
+            app.dependency_overrides[get_processing_queue_service] = _wrapped_q_dep
 
+            with (
+                patch.object(
+                    ProcessingOrchestrator,
+                    "process_document",
+                    side_effect=AssertionError("POST must not run process_document"),
+                ),
+                patch.object(
+                    ProcessingOrchestrator,
+                    "process_existing_execution",
+                    side_effect=AssertionError("POST must not run process_existing_execution"),
+                ),
+            ):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    req_task = asyncio.create_task(
+                        client.post(f"/api/v1/documents/{doc.id}/processing")
+                    )
+                    await asyncio.wait_for(entered_submit.wait(), timeout=5.0)
+                    assert seen_registries == [rt.registry]
+                    assert len(created_queues) == 1
+                    assert rt.active_orchestrations == 0
+                    req_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(req_task, timeout=5.0)
+                    assert rt.active_orchestrations == 0
+
+    assert rt.is_closed is True
+
+
+@pytest.mark.asyncio
+async def test_api_post_ignores_occupied_parser_capacity_and_hides_internal_queue_fields() -> None:
+    """Verify parser slot saturation does not return 429 on POST and queue fields stay hidden."""
+    user = _make_user()
+    harness = InMemoryAPITestHarness(user)
+    harness.runtime = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=0)
+    doc = harness.add_doc(_make_doc(user, content_type="application/pdf", filename="busy.pdf"))
+    app = harness.make_app()
+
+    try:
+        # Hold the single active parser permit in the API runtime intentionally
+        await harness.runtime.limiter.acquire_slot()
+        try:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
-                req_task = asyncio.create_task(
-                    client.post(f"/api/v1/documents/{doc.id}/processing")
-                )
-                await asyncio.wait_for(entered_orchestrator.wait(), timeout=5.0)
-                assert seen_runtimes == [rt]
-                req_task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(req_task, timeout=5.0)
-                # Slot cleanly released upon request cancellation
-                assert rt.active_orchestrations == 0
-
-    assert rt.is_closed is True
+                resp = await client.post(f"/api/v1/documents/{doc.id}/processing")
+                assert resp.status_code == status.HTTP_202_ACCEPTED
+                payload = resp.json()
+                assert payload["status"] == "pending"
+                expected_keys = {
+                    "id",
+                    "document_id",
+                    "processor_name",
+                    "processor_version",
+                    "status",
+                    "input_sha256",
+                    "result_schema_version",
+                    "has_result",
+                    "error_code",
+                    "error_message",
+                    "correlation_id",
+                    "created_at",
+                    "started_at",
+                    "finished_at",
+                    "updated_at",
+                }
+                assert set(payload.keys()) == expected_keys
+                for forbidden in (
+                    "claim_token",
+                    "fencing_token",
+                    "worker_id",
+                    "attempt_count",
+                    "max_attempts",
+                    "available_at",
+                    "job_id",
+                ):
+                    assert forbidden not in payload
+                    assert forbidden not in resp.text
+        finally:
+            harness.runtime.limiter.release_slot_direct()
+    finally:
+        await harness.runtime.shutdown()

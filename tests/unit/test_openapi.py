@@ -139,6 +139,17 @@ def test_openapi_schemas_never_expose_sensitive_fields() -> None:
         assert "password" not in properties
         assert "secret" not in properties
         assert "storage_key" not in properties
+        assert "claim_token" not in properties
+        assert "fencing_token" not in properties
+        assert "worker_id" not in properties
+
+    # Phase 5.2 asynchronous dispatch contract checks on POST /processing
+    post_proc = schema["paths"]["/api/v1/documents/{document_id}/processing"]["post"]
+    post_responses = post_proc["responses"]
+    assert "202" in post_responses
+    assert "200" not in post_responses
+    assert "Location" in post_responses["202"].get("headers", {})
+    assert "X-Correlation-ID" in post_responses["202"].get("headers", {})
 
 
 def test_openapi_docs_endpoints_in_development() -> None:

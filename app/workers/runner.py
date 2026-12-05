@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from datetime import UTC, datetime
+import time
+from datetime import UTC, timedelta
 from typing import Any
 
 from app.db.models.document_processing import DocumentProcessing
@@ -88,6 +89,7 @@ class ProcessingWorkerRunner:
             return 0
 
         claim_limit = min(free_slots, self._config.max_jobs_per_poll)
+        claim_started_mono = time.monotonic()
         leases = await self._queue.claim_next_jobs(
             worker_id=self._config.worker_id,
             limit=claim_limit,
@@ -105,7 +107,7 @@ class ProcessingWorkerRunner:
             return 0
         for lease in leases:
             task = asyncio.create_task(
-                self._execute_claimed_job(lease),
+                self._execute_claimed_job(lease, claim_started_mono=claim_started_mono),
                 name=f"worker-job-{lease.job_id}",
             )
             task.add_done_callback(self._consume_task_exception)
@@ -255,15 +257,29 @@ class ProcessingWorkerRunner:
             except TimeoutError:
                 continue
 
-    async def _execute_claimed_job(self, lease: ClaimedJobLease) -> None:
+    async def _execute_claimed_job(
+        self,
+        lease: ClaimedJobLease,
+        *,
+        claim_started_mono: float | None = None,
+    ) -> None:
         """Execute one claimed job with background lease heartbeat and fenced completion."""
         lease_lost = False
         job_finished = asyncio.Event()
         exec_task: asyncio.Task[Any] | None = None
+        claim_origin_mono = (
+            claim_started_mono if claim_started_mono is not None else time.monotonic()
+        )
+        claimed_at_utc = (
+            lease.claimed_at
+            if lease.claimed_at.tzinfo is not None
+            else lease.claimed_at.replace(tzinfo=UTC)
+        )
 
         async def _heartbeat_loop() -> None:
             nonlocal lease_lost
-            current_lease_expires_at = lease.lease_expires_at
+            initial_span = max(0.0, (lease.lease_expires_at - lease.claimed_at).total_seconds())
+            lease_deadline_mono = claim_origin_mono + initial_span
             while not job_finished.is_set():
                 try:
                     await asyncio.wait_for(
@@ -274,6 +290,7 @@ class ProcessingWorkerRunner:
                 except TimeoutError:
                     pass
 
+                call_started_mono = time.monotonic()
                 try:
                     renewed = await self._queue.renew_lease(
                         job_id=lease.job_id,
@@ -291,8 +308,8 @@ class ProcessingWorkerRunner:
                         lease.job_id,
                         _sanitize_message(str(hb_exc)),
                     )
-                    # Check against latest renewed expiry rather than stale initial claim expiry
-                    if datetime.now(UTC) >= current_lease_expires_at:
+                    # Evaluate expiration via monotonic deadline anchored to DB lease span
+                    if time.monotonic() >= lease_deadline_mono:
                         lease_lost = True
                         self._jobs_lease_lost += 1
                         logger.error(
@@ -319,7 +336,11 @@ class ProcessingWorkerRunner:
                         exec_task.cancel()
                     return
 
-                current_lease_expires_at = renewed
+                renewed_utc = renewed if renewed.tzinfo is not None else renewed.replace(tzinfo=UTC)
+                elapsed_since_claim = max(0.0, call_started_mono - claim_origin_mono)
+                estimated_db_now = claimed_at_utc + timedelta(seconds=elapsed_since_claim)
+                remaining_seconds = max(0.0, (renewed_utc - estimated_db_now).total_seconds())
+                lease_deadline_mono = call_started_mono + remaining_seconds
 
         async def _fenced_complete_hook(session: Any, _exec: DocumentProcessing) -> None:
             await self._queue.mark_claimed_completed_in_session(

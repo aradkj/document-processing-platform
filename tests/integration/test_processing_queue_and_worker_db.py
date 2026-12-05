@@ -1318,3 +1318,91 @@ async def test_pg_orchestrator_existing_execution_stage_cancellations(
             await rt.shutdown()
     finally:
         await _cleanup_users(user)
+
+
+@pytest.mark.asyncio
+async def test_pg_clock_skew_across_api_worker_and_recovery_uses_db_clock(
+    queue_storage: LocalStorage,
+) -> None:
+    """Simulate +/-300s clock skew; PG clock_timestamp() keeps claim/renew/recovery sane."""
+    if not await is_postgres_available():
+        pytest.skip("PostgreSQL is not reachable.")
+
+    user = await _seed_user("q_clock_skew")
+    try:
+        doc = await _seed_doc(
+            owner=user,
+            storage=queue_storage,
+            data=make_test_pdf(["Distributed Clock Skew"]),
+            content_type=DocumentFormat.PDF.value,
+            filename="skew.pdf",
+        )
+        sf = get_session_factory()
+        rt = ProcessingRuntime(max_active_parsers=1, max_queued_parsers=2)
+        q = ProcessingQueueService(session_factory=sf)
+        try:
+
+            def _make_skewed_datetime(delta_seconds: float) -> type[datetime]:
+                delta = timedelta(seconds=delta_seconds)
+
+                class _SkewedDatetime(datetime):
+                    @classmethod
+                    def now(cls, tz: Any = None) -> _SkewedDatetime:
+                        dt = datetime.now(tz or UTC) + delta
+                        return cls.fromtimestamp(dt.timestamp(), tz=dt.tzinfo)
+
+                return _SkewedDatetime
+
+            # 1. Skewed API host (+300s) submits job; worker (-300s) claims immediately
+            with patch("app.services.processing_queue.datetime", _make_skewed_datetime(+300.0)):
+                sub = await q.submit_document_job(doc.id, registry=rt.registry, max_attempts=3)
+
+            with patch("app.services.processing_queue.datetime", _make_skewed_datetime(-300.0)):
+                claimed = await q.claim_next_jobs(
+                    worker_id="w-behind",
+                    limit=1,
+                    lease_duration_seconds=30.0,
+                )
+            assert len(claimed) == 1
+            lease = claimed[0]
+            assert 29.0 <= (lease.lease_expires_at - lease.claimed_at).total_seconds() <= 31.0
+
+            # 2. Recovery worker +600s ahead must NOT falsely reclaim valid lease via host clock
+            with patch("app.services.processing_queue.datetime", _make_skewed_datetime(+600.0)):
+                rec_active = await q.recover_stale_leases(batch_size=10)
+            assert rec_active.scanned == 0
+            assert rec_active.rescheduled == 0
+
+            # 3. Renewal extends cleanly on DB clock regardless of worker -300s skew
+            with patch("app.services.processing_queue.datetime", _make_skewed_datetime(-300.0)):
+                renewed = await q.renew_lease(
+                    job_id=lease.job_id,
+                    worker_id=lease.worker_id,
+                    claim_token=lease.claim_token,
+                    fencing_token=lease.fencing_token,
+                    lease_duration_seconds=45.0,
+                )
+            assert renewed is not None
+            assert renewed > lease.lease_expires_at
+
+            # Clean up queued row completion
+            orch = ProcessingOrchestrator(session_factory=sf, storage=queue_storage, runtime=rt)
+
+            async def _complete_cb(sess: Any, _ex: DocumentProcessing) -> None:
+                await q.mark_claimed_completed_in_session(
+                    sess,
+                    job_id=lease.job_id,
+                    claim_token=lease.claim_token,
+                    fencing_token=lease.fencing_token,
+                    worker_id=lease.worker_id,
+                )
+
+            await orch.process_existing_execution(
+                sub.execution.id,
+                document_id=doc.id,
+                on_before_commit_completion=_complete_cb,
+            )
+        finally:
+            await rt.shutdown()
+    finally:
+        await _cleanup_users(user)
