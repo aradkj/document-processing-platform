@@ -154,8 +154,7 @@ class ShareTokenRedactionFilter(logging.Filter):
         if record.args:
             if isinstance(record.args, tuple):
                 record.args = tuple(
-                    redact_share_tokens(arg) if isinstance(arg, str) else arg
-                    for arg in record.args
+                    redact_share_tokens(arg) if isinstance(arg, str) else arg for arg in record.args
                 )
             elif isinstance(record.args, dict):
                 record.args = {
