@@ -11,6 +11,9 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.db.models.document_processing import DocumentProcessing
+    from app.db.models.document_search_index import DocumentSearchIndex
+    from app.db.models.document_tag import DocumentTag
+    from app.db.models.folder import Folder
     from app.db.models.user import User
 
 
@@ -26,6 +29,7 @@ class Document(Base):
         CheckConstraint("storage_key ~ '^[0-9a-f]{32}$'", name="storage_key_hex32"),
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_hex64"),
         Index("ix_documents_user_id_created_at", "user_id", "created_at"),
+        Index("ix_documents_user_id_folder_id_created_at", "user_id", "folder_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -37,6 +41,12 @@ class Document(Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+    folder_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("folders.id", ondelete="SET NULL"),
+        nullable=True,
+        default=None,
     )
     storage_key: Mapped[str] = mapped_column(
         String(32),
@@ -82,6 +92,26 @@ class Document(Base):
         back_populates="documents",
         lazy="raise",
     )
+    folder: Mapped["Folder | None"] = relationship(
+        "Folder",
+        back_populates="documents",
+        lazy="raise",
+    )
+    document_tags: Mapped[list["DocumentTag"]] = relationship(
+        "DocumentTag",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    search_index: Mapped["DocumentSearchIndex | None"] = relationship(
+        "DocumentSearchIndex",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+        lazy="raise",
+    )
     processing_runs: Mapped[list["DocumentProcessing"]] = relationship(
         "DocumentProcessing",
         back_populates="document",
@@ -95,6 +125,7 @@ class Document(Base):
         *,
         id: uuid.UUID | None = None,
         user_id: uuid.UUID,
+        folder_id: uuid.UUID | None = None,
         storage_key: str,
         original_filename: str,
         content_type: str,
@@ -109,6 +140,7 @@ class Document(Base):
         super().__init__(
             id=id or uuid.uuid4(),
             user_id=user_id,
+            folder_id=folder_id,
             storage_key=storage_key,
             original_filename=original_filename,
             content_type=content_type,

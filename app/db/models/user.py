@@ -12,9 +12,11 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.db.models.document import Document
     from app.db.models.email_verification_token import EmailVerificationToken
+    from app.db.models.folder import Folder
     from app.db.models.password_reset_token import PasswordResetToken
     from app.db.models.refresh_token import RefreshToken
     from app.db.models.role import Role
+    from app.db.models.tag import Tag
 
 
 class User(Base):
@@ -111,6 +113,20 @@ class User(Base):
         "Document",
         back_populates="user",
         passive_deletes="all",
+        lazy="raise",
+    )
+    folders: Mapped[list["Folder"]] = relationship(
+        "Folder",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    tags: Mapped[list["Tag"]] = relationship(
+        "Tag",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
         lazy="raise",
     )
 

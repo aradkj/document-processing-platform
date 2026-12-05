@@ -12,11 +12,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
 from app.db.models.document import Document
+from app.db.models.document_processing import DocumentProcessing
+from app.db.models.document_search_index import DocumentSearchIndex
+from app.db.models.document_tag import DocumentTag
+from app.db.models.tag import Tag
 from app.db.models.user import User
 from app.services.document_validation import (
     EmptyFileError,
@@ -423,25 +427,76 @@ async def list_documents(
     created_after: datetime | None = None,
     created_before: datetime | None = None,
     q: str | None = None,
+    search_content: bool = False,
+    folder_id: uuid.UUID | None = None,
+    unfiled: bool = False,
+    tag_ids: list[uuid.UUID] | None = None,
+    tag_match: str = "all",
+    processing_status: str | None = None,
 ) -> tuple[list[Document], int]:
     """Query, filter, and paginate documents owned by user_id with deterministic sorting.
 
     Guarantees & Semantics:
     - Strict owner isolation in SQL (Document.user_id == user_id).
     - Hides pending-deletion documents (Document.deletion_pending_at.is_(None)).
+    - Optional folder filtering (`folder_id` or `unfiled=True`).
+    - Optional tag filtering with `all` (AND) or `any` (OR) semantics via EXISTS.
+    - Optional `processing_status` filtering against the latest execution per document.
+    - Optional PostgreSQL full-text search across latest succeeded `extracted_text`
+      when `search_content=True`, combined with filename substring search.
     - Database-level pagination via LIMIT and OFFSET.
-    - Deterministic tie-breaking using Document.id: ensures stable ordering across
-      paginated pages when the underlying dataset remains unchanged.
-    - Concurrency Limitation: Under standard SQL LIMIT/OFFSET pagination in READ COMMITTED
-      isolation, concurrent inserts or deletions by the user between separate HTTP requests
-      may cause items to shift across page boundaries.
-    - Parameterized SQL with wildcard escaping for filename search.
+    - Deterministic tie-breaking using Document.id.
     - Total count calculated using identical filtering criteria.
     """
-    conditions = [
+    conditions: list[Any] = [
         Document.user_id == user_id,
         Document.deletion_pending_at.is_(None),
     ]
+
+    if unfiled:
+        conditions.append(Document.folder_id.is_(None))
+    elif folder_id is not None:
+        conditions.append(Document.folder_id == folder_id)
+
+    if tag_ids:
+        unique_tag_ids = list(dict.fromkeys(tag_ids))
+        if tag_match == "any":
+            conditions.append(
+                exists(
+                    select(1)
+                    .select_from(DocumentTag)
+                    .join(Tag, Tag.id == DocumentTag.tag_id)
+                    .where(
+                        DocumentTag.document_id == Document.id,
+                        DocumentTag.tag_id.in_(unique_tag_ids),
+                        Tag.user_id == user_id,
+                    )
+                )
+            )
+        else:
+            for tid in unique_tag_ids:
+                conditions.append(
+                    exists(
+                        select(1)
+                        .select_from(DocumentTag)
+                        .join(Tag, Tag.id == DocumentTag.tag_id)
+                        .where(
+                            DocumentTag.document_id == Document.id,
+                            DocumentTag.tag_id == tid,
+                            Tag.user_id == user_id,
+                        )
+                    )
+                )
+
+    if processing_status is not None:
+        latest_status_subq = (
+            select(DocumentProcessing.status)
+            .where(DocumentProcessing.document_id == Document.id)
+            .order_by(DocumentProcessing.created_at.desc(), DocumentProcessing.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        conditions.append(latest_status_subq == processing_status)
 
     if content_type is not None:
         trimmed_ct = content_type.strip()
@@ -458,7 +513,21 @@ async def list_documents(
         trimmed_q = q.strip()
         if trimmed_q:
             escaped_q = escape_like_wildcards(trimmed_q)
-            conditions.append(Document.original_filename.ilike(f"%{escaped_q}%", escape="\\"))
+            filename_cond = Document.original_filename.ilike(f"%{escaped_q}%", escape="\\")
+            if search_content:
+                ts_query = func.plainto_tsquery("simple", trimmed_q)
+                content_cond = exists(
+                    select(1)
+                    .select_from(DocumentSearchIndex)
+                    .where(
+                        DocumentSearchIndex.document_id == Document.id,
+                        DocumentSearchIndex.user_id == user_id,
+                        DocumentSearchIndex.search_vector.op("@@")(ts_query),
+                    )
+                )
+                conditions.append(or_(filename_cond, content_cond))
+            else:
+                conditions.append(filename_cond)
 
     count_stmt = select(func.count()).select_from(Document).where(*conditions)
     count_res = await session.execute(count_stmt)

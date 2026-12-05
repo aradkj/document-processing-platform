@@ -117,14 +117,18 @@ def test_document_model_table_metadata() -> None:
     assert "ck_documents_storage_key_hex32" in ck_names
     assert "ck_documents_sha256_hex64" in ck_names
 
-    # Foreign key constraint with RESTRICT
+    # Foreign key constraints (user_id RESTRICT, folder_id SET NULL)
     fks = [c for c in table.constraints if isinstance(c, ForeignKeyConstraint)]
-    assert len(fks) == 1
-    fk = fks[0]
-    assert fk.columns.keys() == ["user_id"]
-    for element in fk.elements:
+    assert len(fks) == 2
+    fk_by_col = {tuple(fk.columns.keys()): fk for fk in fks}
+    user_fk = fk_by_col[("user_id",)]
+    for element in user_fk.elements:
         assert element.target_fullname == "users.id"
         assert element.ondelete == "RESTRICT"
+    folder_fk = fk_by_col[("folder_id",)]
+    for element in folder_fk.elements:
+        assert element.target_fullname == "folders.id"
+        assert element.ondelete == "SET NULL"
 
     # Unique constraint on storage_key
     uqs = [c for c in table.constraints if isinstance(c, UniqueConstraint)]

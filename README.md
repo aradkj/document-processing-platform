@@ -4,9 +4,11 @@ A modern, high-performance, and secure asynchronous backend for the Document Pro
 
 ## Current Phase
 
-**Phase 5.2 — Asynchronous Processing API Dispatch (Verified)**
+**Phase 6 — Advanced Document Search & Organization (Verified)**
 
-The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1), Document Models (Phase 3.2), Secure Document Upload (Phase 3.3), Listing & Metadata Management (Phase 3.4), Secure Download & Coordinated Deletion (Phase 3.5), Processing Foundation (Phase 4.1), Processing Lifecycle & Persistence (Phase 4.2), Secure Document Detection & PDF Processing Engine (Phase 4.3), Secure Image Processing Engine (Phase 4.4), Processing Orchestration & Result Storage (Phase 4.5), Processing API Integration (Phase 4.6), Security & Reliability Hardening (Phase 4.7), Final Verification & Phase 5 Readiness Certification (Phase 4.8), Durable Job Queue & Worker Runtime Foundation (Phase 5.1), and Asynchronous Processing API Dispatch (Phase 5.2):
+The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1–3.5), Processing Engine & Lifecycle (Phase 4.1–4.8), Durable Job Queue & Worker Runtime (Phase 5.1), Asynchronous Processing API Dispatch (Phase 5.2), and Advanced Document Search & Organization (Phase 6):
+- **Advanced Document Search (Phase 6A):** `GET /api/v1/documents` extends owner-scoped listing with `search_content=true` (PostgreSQL `simple` `tsvector` + GIN index over `document_search_index`, synchronized transactionally with the latest successful `ProcessingResult.extracted_text`), `folder_id`, `unfiled=true`, `tag_ids` with `tag_match=all|any` (`AND`/`OR`), and `processing_status` (latest execution status), while preserving 100% backward compatibility for existing `q` filename substring search.
+- **Folder & Tag Organization (Phase 6B–6C):** Owner-scoped hierarchical folders (`/api/v1/folders`, max depth 10, cycle/cross-user protection, safe non-destructive deletion moving items to parent/root) and Unicode-normalized tags (`/api/v1/tags`, `/api/v1/documents/{id}/tags`, `/api/v1/documents/{id}/folder`), enforced via service validation and PostgreSQL triggers in migration `0016_search_folders_tags`.
 - **Asynchronous Processing API Dispatch (Phase 5.2):** `POST /api/v1/documents/{document_id}/processing` authenticates the caller, verifies document ownership (`404` anti-IDOR) and active state (`409` if pending deletion), validates format support via the lifespan `ProcessingRuntime.registry`, atomically commits a `pending` `DocumentProcessing` execution and a `queued` `ProcessingJob` via `ProcessingQueueService.submit_document_job()`, and returns **`202 Accepted`** with `Location: /api/v1/documents/{document_id}/processing/{execution_id}` and `X-Correlation-ID` without executing format parsing inside the HTTP request.
 - **Polling & Result Workflow:** Clients poll `GET /api/v1/documents/{document_id}/processing/{execution_id}` (or list history via `GET /api/v1/documents/{document_id}/processing`) to observe lifecycle progression (`pending` -> `running` -> `succeeded` / `failed` / `cancelled`) without exposing internal `claim_token`, `fencing_token`, or worker identifiers. While `pending` or `running`, `GET .../result` returns `409 PROCESSING_RESULT_NOT_READY`; once `succeeded`, `GET .../result` returns validated extracted metadata/text (`200 OK`).
 - **Durable Queue & Isolated Workers (Phase 5.1 + Clock Hardening):** PostgreSQL-native durable job queue (`ProcessingJob`, migration `0015_durable_processing_jobs`) using PostgreSQL server `clock_timestamp()` as the authoritative time source for `available_at` scheduling, `SKIP LOCKED` claims, lease renewals, and stale-lease recovery, paired with monotonic DB-anchored worker heartbeat deadlines (`time.monotonic()`). Workers run as independent non-root OS processes (`python -m app.workers`, `app/workers/`) isolated from the API process; queued jobs survive API restarts and execute whenever workers come online.
@@ -74,7 +76,7 @@ graph TD
 │   └── workflows/
 │       └── ci.yml             # GitHub Actions CI workflow (lint, typecheck, migrations, tests)
 ├── alembic/                   # Database migrations configuration & versions
-│   ├── versions/              # Reversible migration scripts (0001 through 0015)
+│   ├── versions/              # Reversible migration scripts (0001 through 0016)
 │   ├── env.py                 # Alembic async environment
 │   └── script.py.mako         # Migration script template
 ├── app/
@@ -87,8 +89,10 @@ graph TD
 │   │   └── v1/
 │   │       ├── __init__.py    # Version 1 router aggregator
 │   │       ├── auth.py        # 10 Authentication endpoints (register, login, refresh, me, reset, etc.)
-│   │       ├── documents.py   # Document endpoints (upload, listing, metadata retrieval, download, deletion)
-│   │       └── processing.py  # Phase 5.2 Async Processing API endpoints (202 dispatch, history, detail, result)
+│   │       ├── documents.py   # Document endpoints (upload, search/listing, folder/tag links, download, deletion)
+│   │       ├── folders.py     # Phase 6 Folder CRUD, hierarchy moves, and folder document search
+│   │       ├── processing.py  # Phase 5.2 Async Processing API endpoints (202 dispatch, history, detail, result)
+│   │       └── tags.py        # Phase 6 Tag CRUD and tag document search
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── config.py          # Pydantic Settings with production guardrails

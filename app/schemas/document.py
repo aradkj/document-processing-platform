@@ -14,6 +14,10 @@ class DocumentResponse(BaseModel):
         description="Unique logical identifier for the document",
         examples=["9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"],
     )
+    folder_id: uuid.UUID | None = Field(
+        default=None,
+        description="Optional parent folder UUID, or null if unfiled at root",
+    )
     original_filename: str = Field(
         ...,
         description="Original user-provided filename, normalized and validated for display",

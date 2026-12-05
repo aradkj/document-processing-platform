@@ -23,9 +23,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.config import Settings, get_settings
+from app.db.models.document_processing import ProcessingLifecycleStatus
 from app.db.models.user import User
 from app.db.session import get_db_session
 from app.schemas.document import DocumentResponse, PaginatedDocumentResponse
+from app.schemas.organization import (
+    DocumentMoveFolderRequest,
+    DocumentTagAssignRequest,
+    DocumentTagsResponse,
+    TagResponse,
+)
 from app.services.document import (
     DocumentDatabaseFinalizationError,
     DocumentDeletionError,
@@ -48,6 +55,19 @@ from app.services.document_validation import (
     InvalidFilenameError,
     UnsupportedFileTypeError,
 )
+from app.services.folder import (
+    FolderDocumentNotFoundError,
+    FolderNotFoundError,
+    move_document_to_folder,
+)
+from app.services.tag import (
+    TagDocumentNotFoundError,
+    TagNotFoundError,
+    TagValidationError,
+    assign_tags_to_document,
+    get_document_tags,
+    remove_tag_from_document,
+)
 from app.storage import StorageBackend, get_storage
 from app.storage.exceptions import StorageError, StorageObjectNotFoundError
 
@@ -58,6 +78,57 @@ router = APIRouter(tags=["Documents"])
 
 DocumentSortBy = Literal["created_at", "updated_at", "original_filename", "size_bytes"]
 SortOrder = Literal["asc", "desc"]
+TagMatchMode = Literal["all", "any"]
+
+
+def validate_document_search_params(
+    *,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    q: str | None,
+    folder_id: uuid.UUID | None = None,
+    unfiled: bool = False,
+    tag_ids: list[uuid.UUID] | None = None,
+) -> None:
+    """Validate search/filter parameters consistently across document listing endpoints."""
+    if created_after is not None:
+        if created_after.tzinfo is None or created_after.tzinfo.utcoffset(created_after) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Parameter 'created_after' must be a timezone-aware ISO 8601 datetime.",
+            )
+    if created_before is not None:
+        if created_before.tzinfo is None or created_before.tzinfo.utcoffset(created_before) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Parameter 'created_before' must be a timezone-aware ISO 8601 datetime.",
+            )
+
+    if created_after is not None and created_before is not None:
+        if created_after > created_before:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Parameter 'created_after' cannot be later than 'created_before'.",
+            )
+
+    if q is not None:
+        if "\0" in q or any(ord(c) < 32 or ord(c) == 127 for c in q):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Parameter 'q' contains invalid control characters or null bytes.",
+            )
+
+    if unfiled and folder_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Parameters 'folder_id' and 'unfiled=true' cannot be used together.",
+        )
+
+    if tag_ids is not None and len(tag_ids) > 20:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Parameter 'tag_ids' cannot contain more than 20 tag UUIDs.",
+        )
 
 
 @router.get(
@@ -149,42 +220,62 @@ async def list_documents_endpoint(
         Query(
             max_length=255,
             description=(
-                "Search term for case-insensitive partial substring match on original_filename."
+                "Search term for case-insensitive partial substring match on original_filename, "
+                "and extracted text full-text search when search_content=true."
             ),
             examples=["invoice"],
         ),
     ] = None,
+    search_content: Annotated[
+        bool,
+        Query(
+            description=(
+                "When true, also search extracted text from the latest successful "
+                "processing execution using PostgreSQL full-text search."
+            ),
+        ),
+    ] = False,
+    folder_id: Annotated[
+        uuid.UUID | None,
+        Query(
+            description="Filter documents directly inside the specified folder UUID.",
+        ),
+    ] = None,
+    unfiled: Annotated[
+        bool,
+        Query(
+            description="When true, return only unfiled root documents (folder_id is null).",
+        ),
+    ] = False,
+    tag_ids: Annotated[
+        list[uuid.UUID] | None,
+        Query(
+            max_length=20,
+            description="Filter documents by one or more user-owned tag UUIDs (max 20).",
+        ),
+    ] = None,
+    tag_match: Annotated[
+        TagMatchMode,
+        Query(
+            description="Multi-tag filter semantics: 'all' (AND, default) or 'any' (OR).",
+        ),
+    ] = "all",
+    processing_status: Annotated[
+        ProcessingLifecycleStatus | None,
+        Query(
+            description="Filter documents whose latest processing execution has this status.",
+        ),
+    ] = None,
 ) -> PaginatedDocumentResponse:
     """List, search, filter, and paginate documents owned by the caller."""
-    # Validate timezone-awareness
-    if created_after is not None:
-        if created_after.tzinfo is None or created_after.tzinfo.utcoffset(created_after) is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Parameter 'created_after' must be a timezone-aware ISO 8601 datetime.",
-            )
-    if created_before is not None:
-        if created_before.tzinfo is None or created_before.tzinfo.utcoffset(created_before) is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Parameter 'created_before' must be a timezone-aware ISO 8601 datetime.",
-            )
-
-    # Validate date range consistency
-    if created_after is not None and created_before is not None:
-        if created_after > created_before:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Parameter 'created_after' cannot be later than 'created_before'.",
-            )
-
-    # Validate search string for null bytes and control characters
-    if q is not None:
-        if "\0" in q or any(ord(c) < 32 or ord(c) == 127 for c in q):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Parameter 'q' contains invalid control characters or null bytes.",
-            )
+    validate_document_search_params(
+        created_after=created_after,
+        created_before=created_before,
+        q=q,
+        folder_id=folder_id,
+        unfiled=unfiled,
+        tag_ids=tag_ids,
+    )
 
     items, total = await list_documents(
         session=session,
@@ -197,6 +288,12 @@ async def list_documents_endpoint(
         created_after=created_after,
         created_before=created_before,
         q=q,
+        search_content=search_content,
+        folder_id=folder_id,
+        unfiled=unfiled,
+        tag_ids=tag_ids,
+        tag_match=tag_match,
+        processing_status=processing_status.value if processing_status is not None else None,
     )
 
     return PaginatedDocumentResponse(
@@ -549,3 +646,157 @@ async def upload_document_endpoint(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to process and store document upload.",
         ) from exc
+
+
+@router.patch(
+    "/{document_id}/folder",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Move document to a folder or root",
+    description=(
+        "Assign a document to a user-owned folder or pass folder_id=null to unfile it to root. "
+        "Does not modify the stored binary object or SHA-256 digest."
+    ),
+    responses={
+        status.HTTP_200_OK: {"description": "Document folder updated.", "model": DocumentResponse},
+        status.HTTP_401_UNAUTHORIZED: {"description": "Not authenticated or invalid Bearer token."},
+        status.HTTP_404_NOT_FOUND: {"description": "Document or target folder not found."},
+    },
+)
+async def move_document_folder_endpoint(
+    document_id: Annotated[uuid.UUID, Path(description="Target document UUID.")],
+    payload: DocumentMoveFolderRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> DocumentResponse:
+    """Move an owned active document into a user-owned folder or root."""
+    try:
+        doc = await move_document_to_folder(
+            session,
+            user_id=current_user.id,
+            document_id=document_id,
+            folder_id=payload.folder_id,
+        )
+    except FolderNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Folder not found"
+        ) from exc
+    except FolderDocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        ) from exc
+    return DocumentResponse.model_validate(doc)
+
+
+@router.get(
+    "/{document_id}/tags",
+    response_model=DocumentTagsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List tags assigned to a document",
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Tags assigned to document.",
+            "model": DocumentTagsResponse,
+        },
+        status.HTTP_401_UNAUTHORIZED: {"description": "Not authenticated or invalid Bearer token."},
+        status.HTTP_404_NOT_FOUND: {"description": "Document not found."},
+    },
+)
+async def get_document_tags_endpoint(
+    document_id: Annotated[uuid.UUID, Path(description="Target document UUID.")],
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> DocumentTagsResponse:
+    """Retrieve all user-owned tags currently assigned to an active document."""
+    try:
+        tags = await get_document_tags(
+            session,
+            user_id=current_user.id,
+            document_id=document_id,
+        )
+    except TagDocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        ) from exc
+    return DocumentTagsResponse(
+        document_id=document_id,
+        tags=[TagResponse.model_validate(t) for t in tags],
+    )
+
+
+@router.post(
+    "/{document_id}/tags",
+    response_model=DocumentTagsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Assign tags to a document",
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Tags assigned to document.",
+            "model": DocumentTagsResponse,
+        },
+        status.HTTP_401_UNAUTHORIZED: {"description": "Not authenticated or invalid Bearer token."},
+        status.HTTP_404_NOT_FOUND: {"description": "Document or one or more tags not found."},
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {"description": "Tag assignment limit exceeded."},
+    },
+)
+async def assign_document_tags_endpoint(
+    document_id: Annotated[uuid.UUID, Path(description="Target document UUID.")],
+    payload: DocumentTagAssignRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> DocumentTagsResponse:
+    """Assign user-owned tags to an active document idempotently."""
+    try:
+        tags = await assign_tags_to_document(
+            session,
+            user_id=current_user.id,
+            document_id=document_id,
+            tag_ids=payload.tag_ids,
+        )
+    except TagDocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        ) from exc
+    except TagNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tag not found") from exc
+    except TagValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    return DocumentTagsResponse(
+        document_id=document_id,
+        tags=[TagResponse.model_validate(t) for t in tags],
+    )
+
+
+@router.delete(
+    "/{document_id}/tags/{tag_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove a tag from a document",
+    responses={
+        status.HTTP_204_NO_CONTENT: {"description": "Tag removed from document."},
+        status.HTTP_401_UNAUTHORIZED: {"description": "Not authenticated or invalid Bearer token."},
+        status.HTTP_404_NOT_FOUND: {"description": "Document or tag not found."},
+    },
+)
+async def remove_document_tag_endpoint(
+    document_id: Annotated[uuid.UUID, Path(description="Target document UUID.")],
+    tag_id: Annotated[uuid.UUID, Path(description="Tag UUID to remove.")],
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> Response:
+    """Remove a tag association from an active document."""
+    try:
+        await remove_tag_from_document(
+            session,
+            user_id=current_user.id,
+            document_id=document_id,
+            tag_id=tag_id,
+        )
+    except TagDocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        ) from exc
+    except TagNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tag not found") from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

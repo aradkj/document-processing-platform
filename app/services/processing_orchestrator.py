@@ -36,6 +36,7 @@ from app.processing.result import (
 )
 from app.processing.runtime import ProcessingRuntime
 from app.processing.types import ProcessingLimits, ProcessingStatus
+from app.services.document_search_index import sync_document_search_index
 from app.services.processing_lifecycle import (
     DocumentNotFoundError,
     DocumentPendingDeletionError,
@@ -900,6 +901,14 @@ class ProcessingOrchestrator:
                     session,
                     execution_id,
                     result=result,
+                )
+                await sync_document_search_index(
+                    session,
+                    document_id=document_id,
+                    user_id=doc.user_id,
+                    execution_id=execution_id,
+                    execution_finished_at=completed.finished_at,
+                    extracted_text=result.extracted_text,
                 )
                 if on_before_commit is not None:
                     await on_before_commit(session, completed)
