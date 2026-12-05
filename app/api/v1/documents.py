@@ -33,6 +33,10 @@ from app.schemas.organization import (
     DocumentTagsResponse,
     TagResponse,
 )
+from app.services.authorization import (
+    DocumentQuarantinedError,
+    authorize_owner_download,
+)
 from app.services.document import (
     DocumentDatabaseFinalizationError,
     DocumentDeletionError,
@@ -351,6 +355,14 @@ async def get_document_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found",
         )
+
+    try:
+        authorize_owner_download(doc)
+    except DocumentQuarantinedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document is quarantined and cannot be downloaded.",
+        ) from exc
     return DocumentResponse.model_validate(doc)
 
 
@@ -417,6 +429,14 @@ async def download_document_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found",
         )
+
+    try:
+        authorize_owner_download(doc)
+    except DocumentQuarantinedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document is quarantined and cannot be downloaded.",
+        ) from exc
 
     etag_value = f'"{doc.sha256}"'
     if matches_if_none_match(if_none_match, etag_value):

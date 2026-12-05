@@ -174,6 +174,7 @@ def test_openapi_docs_disabled_in_production() -> None:
         "APP_ENV": "production",
         "DATABASE_URL": "postgresql+asyncpg://prod_user:secret_prod_pass@prod-db.internal:5432/proddb",
         "JWT_SECRET_KEY": "a" * 48,
+        "RATE_LIMIT_HMAC_SECRET": "b" * 48,
         "SMTP_HOST": "smtp.production.internal",
         "SMTP_PORT": "587",
         "SMTP_USE_TLS": "true",

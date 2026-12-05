@@ -117,7 +117,7 @@ async def test_alembic_single_head_and_history() -> None:
     script = ScriptDirectory.from_config(alembic_cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0016_search_folders_tags"
+    assert heads[0] == "0017_phase7_security_sharing"
 
 
 @pytest.mark.asyncio

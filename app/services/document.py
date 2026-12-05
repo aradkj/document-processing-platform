@@ -492,7 +492,7 @@ async def list_documents(
         latest_status_subq = (
             select(DocumentProcessing.status)
             .where(DocumentProcessing.document_id == Document.id)
-            .order_by(DocumentProcessing.created_at.desc(), DocumentProcessing.id.desc())
+            .order_by(DocumentProcessing.execution_seq.desc())
             .limit(1)
             .scalar_subquery()
         )

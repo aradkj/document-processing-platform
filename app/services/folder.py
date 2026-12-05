@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import struct
 import uuid
 from typing import Any
 
@@ -42,6 +44,17 @@ class FolderValidationError(FolderError):
 
 class FolderConflictError(FolderError):
     """Raised when a folder name conflicts within the same owner and parent scope."""
+
+
+async def _acquire_user_folder_lock(session: AsyncSession, *, user_id: uuid.UUID) -> None:
+    """Acquire a transaction-scoped PostgreSQL advisory lock for user_id's folder hierarchy.
+
+    Key derivation: 64-bit signed BLAKE2b digest of b'folder_hierarchy_v1' + user_id.bytes.
+    Automatically released at COMMIT/ROLLBACK. Canonical order: Advisory Lock -> Folder -> Document.
+    """
+    digest = hashlib.blake2b(b"folder_hierarchy_v1" + user_id.bytes, digest_size=8).digest()
+    lock_key = struct.unpack(">q", digest)[0]
+    await session.execute(select(func.pg_advisory_xact_lock(lock_key)))
 
 
 def _validate_folder_name(raw_name: str) -> tuple[str, str]:
@@ -166,6 +179,8 @@ async def create_folder(
     """Create a new user-owned folder, optionally nested under parent_id."""
     display_name, normalized_name = _validate_folder_name(name)
     cleaned_description = _validate_folder_description(description)
+
+    await _acquire_user_folder_lock(session, user_id=user_id)
 
     if parent_id is not None:
         parent_res = await session.execute(
@@ -295,6 +310,8 @@ async def update_folder(
     if parent_id is not _UNSET and parent_id == folder_id:
         raise FolderValidationError("Folder cannot be its own parent.")
 
+    await _acquire_user_folder_lock(session, user_id=user_id)
+
     # Lock folders in canonical UUID order to prevent concurrent-move deadlocks
     ids_to_lock = [folder_id]
     if parent_id is not _UNSET and parent_id is not None:
@@ -368,6 +385,8 @@ async def delete_folder(
 
     Never deletes documents or physical storage objects.
     """
+    await _acquire_user_folder_lock(session, user_id=user_id)
+
     folder_res = await session.execute(
         select(Folder).where(Folder.id == folder_id, Folder.user_id == user_id).with_for_update()
     )
@@ -399,6 +418,7 @@ async def delete_folder(
                 sibling_cond,
                 Folder.id != folder_id,
             )
+            .order_by(Folder.id.asc())
             .with_for_update()
         )
         existing_names = {row[0] for row in siblings_res.all()}
@@ -440,9 +460,11 @@ async def move_document_to_folder(
 ) -> Document:
     """Assign a document to a user-owned folder or move it to root (folder_id=None).
 
-    Canonical lock ordering: Folder (if any) -> Document.
+    Canonical lock ordering: User Folder Advisory Lock -> Folder (if any) -> Document.
     Never modifies storage_key, sha256, or StorageBackend objects.
     """
+    await _acquire_user_folder_lock(session, user_id=user_id)
+
     if folder_id is not None:
         folder_res = await session.execute(
             select(Folder.id)

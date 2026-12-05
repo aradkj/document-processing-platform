@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Text,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -101,6 +103,7 @@ class DocumentProcessing(Base):
         Index("ix_document_processings_document_id_created_at", "document_id", "created_at"),
         Index("ix_document_processings_status_created_at", "status", "created_at"),
         Index("ix_document_processings_document_id_status", "document_id", "status"),
+        Index("ix_document_processings_execution_seq", "execution_seq"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -111,6 +114,11 @@ class DocumentProcessing(Base):
     document_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    execution_seq: Mapped[int] = mapped_column(
+        BigInteger,
+        server_default=text("nextval('seq_document_processings_execution_seq')"),
         nullable=False,
     )
     processor_name: Mapped[str] = mapped_column(

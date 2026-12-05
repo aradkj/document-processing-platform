@@ -63,7 +63,18 @@ def sanitize_text(text: str) -> str:
         sanitized,
         flags=re.IGNORECASE,
     )
-    return sanitized
+    # 5. Redact public share bearer tokens embedded in URL paths
+    return redact_share_tokens(sanitized)
+
+
+def redact_share_tokens(text: str) -> str:
+    """Redact bearer share tokens from `/api/v1/shares/<token>` URLs."""
+    return re.sub(
+        r"(/api/v1/shares/)[^/\s?\"']+",
+        r"\1[redacted_token]",
+        text,
+        flags=re.IGNORECASE,
+    )
 
 
 def sanitize_data(data: Any) -> Any:
@@ -134,6 +145,26 @@ class StructuredJsonFormatter(logging.Formatter):
         return json.dumps(log_data, default=str)
 
 
+class ShareTokenRedactionFilter(logging.Filter):
+    """Redact share bearer tokens in log records (including uvicorn.access request lines)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_share_tokens(record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_share_tokens(arg) if isinstance(arg, str) else arg
+                    for arg in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: redact_share_tokens(v) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+        return True
+
+
 def setup_logging(log_level: str = "INFO") -> None:
     """Configure root logger with structured JSON formatting and secret redaction."""
     level = getattr(logging, log_level.upper(), logging.INFO)
@@ -149,8 +180,14 @@ def setup_logging(log_level: str = "INFO") -> None:
     handler = logging.StreamHandler()
     handler.setLevel(level)
     handler.setFormatter(StructuredJsonFormatter())
+    redaction_filter = ShareTokenRedactionFilter()
+    handler.addFilter(redaction_filter)
     root_logger.addHandler(handler)
 
     # Keep database engine logging reasonable and prevent leaking statements
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
-    logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.setLevel(logging.INFO)
+    access_logger.addFilter(redaction_filter)
+    logging.getLogger("app").addFilter(redaction_filter)
+    logging.getLogger("httpx").addFilter(redaction_filter)

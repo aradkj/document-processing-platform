@@ -4,13 +4,14 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import RequestResponseEndpoint
 
 from app.api.health import router as health_router
 from app.api.v1 import api_v1_router
 from app.core.config import get_settings
-from app.core.logging import setup_logging
+from app.core.logging import ShareTokenRedactionFilter, sanitize_text, setup_logging
 from app.db.session import close_engine
 from app.processing.exceptions import OrchestrationShutdownError, _sanitize_message
 from app.processing.runtime import ProcessingRuntime
@@ -156,6 +157,9 @@ authentication, and session management.
 def create_application() -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = get_settings()
+    redaction_filter = ShareTokenRedactionFilter()
+    for logger_name in ("app", "uvicorn.access", "uvicorn.error"):
+        logging.getLogger(logger_name).addFilter(redaction_filter)
 
     app = FastAPI(
         title=settings.APP_NAME,
@@ -189,13 +193,42 @@ def create_application() -> FastAPI:
         },
     )
 
+    @app.middleware("http")
+    async def security_headers_middleware(
+        request: Request,
+        call_next: RequestResponseEndpoint,
+    ) -> Response:
+        """Apply defensive HTTP security headers without breaking dev Swagger UI."""
+        response = await call_next(request)
+        path = request.url.path
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        if not path.startswith(("/docs", "/redoc", "/openapi.json")):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            )
+        if (
+            path.startswith("/api/v1/auth")
+            or path.startswith("/api/v1/shares")
+            or "/shares" in path
+        ):
+            response.headers.setdefault("Cache-Control", "no-store")
+        if settings.is_production and settings.ENABLE_HSTS:
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            )
+        return response
+
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         """Catch all unhandled exceptions to prevent stack trace leakage to API clients."""
         logger.exception(
             "Unhandled server error processing request: %s %s",
             request.method,
-            request.url.path,
+            sanitize_text(request.url.path),
         )
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

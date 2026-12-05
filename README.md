@@ -4,9 +4,13 @@ A modern, high-performance, and secure asynchronous backend for the Document Pro
 
 ## Current Phase
 
-**Phase 6 — Advanced Document Search & Organization (Verified)**
+**Phase 6.1 Hardening + Phase 7 — Security & Sharing (Verified)**
 
-The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1–3.5), Processing Engine & Lifecycle (Phase 4.1–4.8), Durable Job Queue & Worker Runtime (Phase 5.1), Asynchronous Processing API Dispatch (Phase 5.2), and Advanced Document Search & Organization (Phase 6):
+The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1–3.5), Processing Engine & Lifecycle (Phase 4.1–4.8), Durable Job Queue & Worker Runtime (Phase 5.1), Asynchronous Processing API Dispatch (Phase 5.2), Advanced Document Search & Organization (Phase 6 + 6.1 Hardening), and Security & Sharing (Phase 7):
+- **Phase 6.1 Hardening:** Per-user `pg_advisory_xact_lock` canonical lock ordering (`Advisory Lock -> Folder -> Document`) for deadlock-free folder hierarchy operations, PostgreSQL-authoritative `execution_seq` (`seq_document_processings_execution_seq`) for deterministic search-index freshness immune to host clock skew, and verified GIN index (`ix_document_search_index_search_vector`) query plans.
+- **Secure Document Sharing (Phase 7):** Owner-scoped share grants (`POST/GET/DELETE /api/v1/documents/{id}/shares`) storing only SHA-256 verifiers of 256-bit CSPRNG tokens (`secrets.token_urlsafe(32)`), explicit `'read'`/`'download'` permissions, PostgreSQL `clock_timestamp()` expiration & revocation, bounded `max_access_count`, and uniform `404` public endpoints (`GET /api/v1/shares/{token}`, `GET /api/v1/shares/{token}/download`) streaming via `StorageBackend`.
+- **Malware Scanning & Quarantine:** Vendor-neutral `MalwareScanner` abstraction with ClamAV `zINSTREAM` TCP integration (`POST /api/v1/documents/{id}/scan`), fail-closed `failed` state on scanner unavailability/timeouts, and quarantine enforcement blocking both owner downloads (`403`) and public shares (`404`).
+- **Rate Limiting, Audit & Security Headers:** PostgreSQL-backed distributed fixed-window rate limiting (`rate_limit_buckets`), append-only security audit events (`audit_events`, `GET /api/v1/audit-events`) with DB immutability trigger, and defensive HTTP security headers middleware.
 - **Advanced Document Search (Phase 6A):** `GET /api/v1/documents` extends owner-scoped listing with `search_content=true` (PostgreSQL `simple` `tsvector` + GIN index over `document_search_index`, synchronized transactionally with the latest successful `ProcessingResult.extracted_text`), `folder_id`, `unfiled=true`, `tag_ids` with `tag_match=all|any` (`AND`/`OR`), and `processing_status` (latest execution status), while preserving 100% backward compatibility for existing `q` filename substring search.
 - **Folder & Tag Organization (Phase 6B–6C):** Owner-scoped hierarchical folders (`/api/v1/folders`, max depth 10, cycle/cross-user protection, safe non-destructive deletion moving items to parent/root) and Unicode-normalized tags (`/api/v1/tags`, `/api/v1/documents/{id}/tags`, `/api/v1/documents/{id}/folder`), enforced via service validation and PostgreSQL triggers in migration `0016_search_folders_tags`.
 - **Asynchronous Processing API Dispatch (Phase 5.2):** `POST /api/v1/documents/{document_id}/processing` authenticates the caller, verifies document ownership (`404` anti-IDOR) and active state (`409` if pending deletion), validates format support via the lifespan `ProcessingRuntime.registry`, atomically commits a `pending` `DocumentProcessing` execution and a `queued` `ProcessingJob` via `ProcessingQueueService.submit_document_job()`, and returns **`202 Accepted`** with `Location: /api/v1/documents/{document_id}/processing/{execution_id}` and `X-Correlation-ID` without executing format parsing inside the HTTP request.
@@ -76,7 +80,7 @@ graph TD
 │   └── workflows/
 │       └── ci.yml             # GitHub Actions CI workflow (lint, typecheck, migrations, tests)
 ├── alembic/                   # Database migrations configuration & versions
-│   ├── versions/              # Reversible migration scripts (0001 through 0016)
+│   ├── versions/              # Reversible migration scripts (0001 through 0017)
 │   ├── env.py                 # Alembic async environment
 │   └── script.py.mako         # Migration script template
 ├── app/
@@ -92,6 +96,7 @@ graph TD
 │   │       ├── documents.py   # Document endpoints (upload, search/listing, folder/tag links, download, deletion)
 │   │       ├── folders.py     # Phase 6 Folder CRUD, hierarchy moves, and folder document search
 │   │       ├── processing.py  # Phase 5.2 Async Processing API endpoints (202 dispatch, history, detail, result)
+│   │       ├── shares.py      # Phase 7 Sharing management, public share access, malware scan, and audit endpoints
 │   │       └── tags.py        # Phase 6 Tag CRUD and tag document search
 │   ├── core/
 │   │   ├── __init__.py

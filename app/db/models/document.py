@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, Uuid, func
@@ -12,9 +13,19 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.db.models.document_processing import DocumentProcessing
     from app.db.models.document_search_index import DocumentSearchIndex
+    from app.db.models.document_share import DocumentShare
     from app.db.models.document_tag import DocumentTag
     from app.db.models.folder import Folder
     from app.db.models.user import User
+
+
+class DocumentScanStatus(StrEnum):
+    """Malware scan status for a persisted document."""
+
+    PENDING = "pending"
+    CLEAN = "clean"
+    INFECTED = "infected"
+    FAILED = "failed"
 
 
 class Document(Base):
@@ -28,6 +39,10 @@ class Document(Base):
         CheckConstraint("size_bytes >= 0", name="size_bytes_non_negative"),
         CheckConstraint("storage_key ~ '^[0-9a-f]{32}$'", name="storage_key_hex32"),
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256_hex64"),
+        CheckConstraint(
+            "scan_status IN ('pending', 'clean', 'infected', 'failed')",
+            name="ck_documents_scan_status",
+        ),
         Index("ix_documents_user_id_created_at", "user_id", "created_at"),
         Index("ix_documents_user_id_folder_id_created_at", "user_id", "folder_id", "created_at"),
     )
@@ -85,6 +100,27 @@ class Document(Base):
         nullable=True,
         default=None,
     )
+    scan_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=DocumentScanStatus.PENDING.value,
+        server_default=DocumentScanStatus.PENDING.value,
+    )
+    scanned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        default=None,
+    )
+    quarantined_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        default=None,
+    )
+    quarantine_reason: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
+    )
 
     # Relationships (lazy="raise" prevents implicit sync I/O in async context)
     user: Mapped["User"] = relationship(
@@ -112,6 +148,13 @@ class Document(Base):
         uselist=False,
         lazy="raise",
     )
+    shares: Mapped[list["DocumentShare"]] = relationship(
+        "DocumentShare",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
     processing_runs: Mapped[list["DocumentProcessing"]] = relationship(
         "DocumentProcessing",
         back_populates="document",
@@ -134,6 +177,10 @@ class Document(Base):
         created_at: datetime | None = None,
         updated_at: datetime | None = None,
         deletion_pending_at: datetime | None = None,
+        scan_status: str = DocumentScanStatus.PENDING.value,
+        scanned_at: datetime | None = None,
+        quarantined_at: datetime | None = None,
+        quarantine_reason: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize a Document entity record."""
@@ -146,6 +193,10 @@ class Document(Base):
             content_type=content_type,
             size_bytes=size_bytes,
             sha256=sha256,
+            scan_status=scan_status,
+            scanned_at=scanned_at,
+            quarantined_at=quarantined_at,
+            quarantine_reason=quarantine_reason,
             **kwargs,
         )
         if created_at is not None:

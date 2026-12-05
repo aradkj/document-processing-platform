@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Computed, DateTime, ForeignKey, Index, Text, Uuid, func
+from sqlalchemy import BigInteger, Computed, DateTime, ForeignKey, Index, Text, Uuid, func
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -44,6 +44,10 @@ class DocumentSearchIndex(Base):
     execution_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("document_processings.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    execution_seq: Mapped[int | None] = mapped_column(
+        BigInteger,
         nullable=True,
     )
     execution_finished_at: Mapped[datetime | None] = mapped_column(
@@ -84,6 +88,7 @@ class DocumentSearchIndex(Base):
         document_id: uuid.UUID,
         user_id: uuid.UUID,
         execution_id: uuid.UUID | None = None,
+        execution_seq: int | None = None,
         execution_finished_at: datetime | None = None,
         extracted_text: str = "",
         indexed_at: datetime | None = None,
@@ -94,6 +99,7 @@ class DocumentSearchIndex(Base):
             document_id=document_id,
             user_id=user_id,
             execution_id=execution_id,
+            execution_seq=execution_seq,
             execution_finished_at=execution_finished_at,
             extracted_text=extracted_text,
             **kwargs,

@@ -88,6 +88,7 @@ def test_production_dangerous_root_rejected() -> None:
         "APP_ENV": "production",
         "DATABASE_URL": "postgresql+asyncpg://prod_user:strong_pass@prod_host:5432/prod_db",
         "JWT_SECRET_KEY": "a_very_secure_and_long_production_jwt_secret_key_32_chars_min",
+        "RATE_LIMIT_HMAC_SECRET": "a_very_secure_and_long_production_rate_limit_hmac_secret_32b",
         "SMTP_HOST": "smtp.company.com",
         "SMTP_PORT": "587",
         "SMTP_FROM_EMAIL": "noreply@company.com",

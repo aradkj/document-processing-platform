@@ -8,6 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_DEV_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/docplatform"
 DEFAULT_DEV_JWT_SECRET_KEY = "dev_insecure_jwt_secret_key_change_in_production_min_32_chars"
+DEFAULT_DEV_RATE_LIMIT_HMAC_SECRET = (
+    "dev_insecure_rate_limit_hmac_secret_change_in_production_32_chars"
+)
 
 
 class Settings(BaseSettings):
@@ -382,6 +385,105 @@ class Settings(BaseSettings):
             )
         return self
 
+    # Phase 7: Sharing, Rate Limiting, Malware Scanning, Audit, and Security Headers
+    SHARE_REQUIRE_CLEAN_SCAN: bool = Field(
+        default=True,
+        description="Require verified clean malware scan before public sharing is allowed.",
+    )
+    SHARE_DEFAULT_TTL_SECONDS: int = Field(
+        default=86400,
+        ge=60,
+        le=31536000,
+        description="Default share link TTL in seconds (24 hours).",
+    )
+    SHARE_MAX_TTL_SECONDS: int = Field(
+        default=2592000,
+        ge=60,
+        le=31536000,
+        description="Maximum allowed share link TTL in seconds (30 days).",
+    )
+    SHARE_RATE_LIMIT_ACCESS_MAX: int = Field(
+        default=60,
+        ge=1,
+        le=10000,
+        description="Max public share access requests per subject per window.",
+    )
+    SHARE_RATE_LIMIT_ACCESS_WINDOW_SECONDS: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+        description="Window size in seconds for public share access rate limiting.",
+    )
+    SHARE_RATE_LIMIT_INVALID_MAX: int = Field(
+        default=10,
+        ge=1,
+        le=1000,
+        description="Max invalid share token attempts per subject per window.",
+    )
+    SHARE_RATE_LIMIT_INVALID_WINDOW_SECONDS: int = Field(
+        default=300,
+        ge=1,
+        le=86400,
+        description="Window size in seconds for invalid share token rate limiting.",
+    )
+    SHARE_RATE_LIMIT_CREATE_MAX: int = Field(
+        default=30,
+        ge=1,
+        le=10000,
+        description="Max share creation/revocation requests per user per window.",
+    )
+    SHARE_RATE_LIMIT_CREATE_WINDOW_SECONDS: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+        description="Window size in seconds for share management rate limiting.",
+    )
+    TRUSTED_PROXY_HEADERS: bool = Field(
+        default=False,
+        description="Trust X-Forwarded-For header only when behind a trusted reverse proxy.",
+    )
+    RATE_LIMIT_HMAC_SECRET: str = Field(
+        default=DEFAULT_DEV_RATE_LIMIT_HMAC_SECRET,
+        min_length=32,
+        description="Dedicated HMAC secret (>= 32 chars) for privacy-preserving rate-limit keys.",
+    )
+    MALWARE_SCAN_ENABLED: bool = Field(
+        default=False,
+        description="Enable ClamAV daemon (clamd) malware scanning.",
+    )
+    CLAMD_HOST: str = Field(
+        default="clamav",
+        description="ClamAV daemon hostname or IP.",
+    )
+    CLAMD_PORT: int = Field(
+        default=3310,
+        ge=1,
+        le=65535,
+        description="ClamAV daemon TCP port.",
+    )
+    CLAMD_TIMEOUT_SECONDS: float = Field(
+        default=10.0,
+        ge=0.5,
+        le=120.0,
+        description="Timeout in seconds for ClamAV scan operations.",
+    )
+    MALWARE_MAX_SCAN_SIZE_BYTES: int = Field(
+        default=52428800,
+        ge=1024,
+        le=524288000,
+        description="Maximum document size in bytes eligible for malware scanning.",
+    )
+    AUDIT_RETENTION_DAYS: int = Field(
+        default=90,
+        ge=1,
+        le=3650,
+        description="Retention period in days for security audit events.",
+    )
+    ENABLE_HSTS: bool = Field(
+        default=False,
+        description="Emit Strict-Transport-Security header in production HTTPS deployments.",
+    )
+
     @model_validator(mode="after")
     def validate_production_configuration(self) -> "Settings":
         """Enforce strict security constraints for production environments."""
@@ -397,6 +499,24 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Default development JWT_SECRET_KEY must not be used in production. "
                     "Provide a secure production JWT secret key."
+                )
+            if self.RATE_LIMIT_HMAC_SECRET == DEFAULT_DEV_RATE_LIMIT_HMAC_SECRET:
+                raise ValueError(
+                    "Default development RATE_LIMIT_HMAC_SECRET must not be used in production. "
+                    "Provide a dedicated production HMAC secret."
+                )
+            if len(self.RATE_LIMIT_HMAC_SECRET) < 32:
+                raise ValueError(
+                    "RATE_LIMIT_HMAC_SECRET must be at least 32 characters long in production."
+                )
+            if self.RATE_LIMIT_HMAC_SECRET == self.JWT_SECRET_KEY:
+                raise ValueError(
+                    "RATE_LIMIT_HMAC_SECRET must be distinct from JWT_SECRET_KEY in production."
+                )
+            if not self.SHARE_REQUIRE_CLEAN_SCAN:
+                raise ValueError(
+                    "SHARE_REQUIRE_CLEAN_SCAN must be True in production to prevent sharing "
+                    "unverified documents."
                 )
             if len(self.JWT_SECRET_KEY) < 32:
                 raise ValueError(

@@ -907,6 +907,7 @@ class ProcessingOrchestrator:
                     document_id=document_id,
                     user_id=doc.user_id,
                     execution_id=execution_id,
+                    execution_seq=completed.execution_seq,
                     execution_finished_at=completed.finished_at,
                     extracted_text=result.extracted_text,
                 )

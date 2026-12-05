@@ -9,11 +9,13 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.config import get_settings
 from app.core.security import TokenExpiredError, TokenInvalidError, decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db_session, get_session_factory
 from app.processing.runtime import ProcessingRuntime
 from app.services.auth import get_user_by_id
+from app.services.malware_scanner import ClamAVScanner, MalwareScanner
 from app.services.processing_orchestrator import ProcessingOrchestrator
 from app.services.processing_queue import ProcessingQueueService
 from app.storage import StorageBackend, get_storage
@@ -230,3 +232,15 @@ def get_processing_queue_service(
 ) -> ProcessingQueueService:
     """Construct ProcessingQueueService wired to the configured async session factory."""
     return ProcessingQueueService(session_factory=session_factory)
+
+
+def get_malware_scanner(request: Request) -> MalwareScanner | None:
+    """Return configured MalwareScanner (ClamAV) when MALWARE_SCAN_ENABLED=True, else None."""
+    settings = get_settings()
+    if not settings.MALWARE_SCAN_ENABLED:
+        return None
+    return ClamAVScanner(
+        host=settings.CLAMD_HOST,
+        port=settings.CLAMD_PORT,
+        timeout_seconds=settings.CLAMD_TIMEOUT_SECONDS,
+    )
