@@ -10,12 +10,14 @@ from typing import Any
 
 from app.core.config import Settings, get_settings
 from app.core.logging import setup_logging
+from app.db.models.worker_heartbeat import WorkerHeartbeatStatus
 from app.db.session import close_engine, get_session_factory
 from app.processing.exceptions import OrchestrationShutdownError, _sanitize_message
 from app.processing.processors._runtime import scavenge_stale_temp_files
 from app.processing.runtime import ProcessingRuntime
 from app.services.processing_orchestrator import ProcessingOrchestrator
 from app.services.processing_queue import ProcessingQueueService
+from app.services.worker_heartbeat import upsert_worker_heartbeat
 from app.storage import create_storage_backend
 from app.workers.config import WorkerConfig
 from app.workers.runner import ProcessingWorkerRunner
@@ -29,6 +31,7 @@ async def run_worker_forever(
     worker_config: WorkerConfig | None = None,
     stop_event: asyncio.Event | None = None,
     install_signal_handlers: bool = True,
+    early_signal_ref: list[int | None] | None = None,
 ) -> None:
     """Initialize independent worker process dependencies, run until signal, and tear down."""
     cfg = settings if settings is not None else get_settings()
@@ -47,7 +50,7 @@ async def run_worker_forever(
     previous_handlers: dict[signal.Signals, Any] = {}
     registered_loop_signals: list[signal.Signals] = []
     stop_watcher_task: asyncio.Task[None] | None = None
-    early_stop_requested = False
+    early_stop_requested = bool(early_signal_ref and early_signal_ref[0] is not None)
     runner: ProcessingWorkerRunner | None = None
 
     def _trigger_stop(signum: int | None = None) -> None:
@@ -55,6 +58,12 @@ async def run_worker_forever(
         if not early_stop_requested:
             logger.info("Worker %s received shutdown trigger (signal=%s).", w_cfg.worker_id, signum)
             early_stop_requested = True
+        else:
+            logger.info(
+                "Worker %s ignoring repeated shutdown signal (signal=%s); teardown in progress.",
+                w_cfg.worker_id,
+                signum,
+            )
         if runner is not None:
             runner.request_shutdown()
 
@@ -72,6 +81,13 @@ async def run_worker_forever(
                 # Windows event loops do not implement add_signal_handler; fall back cleanly
                 previous_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _safe_signal_callback)
+
+    if early_stop_requested:
+        logger.info(
+            "Worker %s honoring early shutdown signal (signal=%s) received before loop setup.",
+            w_cfg.worker_id,
+            early_signal_ref[0] if early_signal_ref else None,
+        )
 
     storage = create_storage_backend(cfg)
     try:
@@ -110,20 +126,48 @@ async def run_worker_forever(
 
         stop_watcher_task = asyncio.create_task(_watch_external_stop())
 
+    async def _worker_heartbeat_loop() -> None:
+        while not early_stop_requested:
+            with contextlib.suppress(Exception):
+                await upsert_worker_heartbeat(
+                    session_factory,
+                    worker_id=w_cfg.worker_id,
+                    status=WorkerHeartbeatStatus.RUNNING,
+                    concurrency=w_cfg.concurrency,
+                    active_jobs=runner.active_job_count if runner is not None else 0,
+                )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.sleep(min(w_cfg.heartbeat_interval_seconds, 10.0))
+
+    with contextlib.suppress(Exception):
+        await upsert_worker_heartbeat(
+            session_factory,
+            worker_id=w_cfg.worker_id,
+            status=WorkerHeartbeatStatus.STARTING,
+            concurrency=w_cfg.concurrency,
+            active_jobs=0,
+        )
+    heartbeat_task = asyncio.create_task(_worker_heartbeat_loop())
+
     try:
         await runner.run()
     finally:
+        if not heartbeat_task.done():
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
+        with contextlib.suppress(Exception):
+            await upsert_worker_heartbeat(
+                session_factory,
+                worker_id=w_cfg.worker_id,
+                status=WorkerHeartbeatStatus.STOPPING,
+                concurrency=w_cfg.concurrency,
+                active_jobs=runner.active_job_count if runner is not None else 0,
+            )
         if stop_watcher_task is not None and not stop_watcher_task.done():
             stop_watcher_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await stop_watcher_task
-
-        for sig in registered_loop_signals:
-            with contextlib.suppress(Exception):
-                loop.remove_signal_handler(sig)
-        for sig, prev in previous_handlers.items():
-            with contextlib.suppress(Exception):
-                signal.signal(sig, prev)
 
         runtime_error: Exception | None = None
         try:
@@ -146,6 +190,12 @@ async def run_worker_forever(
                 "remained unfinished.",
                 processing_runtime.active_orchestrations,
             )
+            for sig in registered_loop_signals:
+                with contextlib.suppress(Exception):
+                    loop.remove_signal_handler(sig)
+            for sig, prev in previous_handlers.items():
+                with contextlib.suppress(Exception):
+                    signal.signal(sig, prev)
             if runtime_error is not None:
                 raise runtime_error
             raise OrchestrationShutdownError(
@@ -161,11 +211,28 @@ async def run_worker_forever(
             storage_error = exc
         finally:
             try:
+                with contextlib.suppress(Exception):
+                    await upsert_worker_heartbeat(
+                        session_factory,
+                        worker_id=w_cfg.worker_id,
+                        status=WorkerHeartbeatStatus.STOPPED,
+                        concurrency=w_cfg.concurrency,
+                        active_jobs=0,
+                    )
                 await close_engine()
             except Exception as exc:
                 logger.error("Error closing worker DB engine: %s", _sanitize_message(str(exc)))
                 if runtime_error is None and storage_error is None:
                     raise
+            finally:
+                # Keep signal handlers active through drain and DB/storage teardown so repeated
+                # SIGTERM/SIGINT signals cannot interrupt resource cleanup.
+                for sig in registered_loop_signals:
+                    with contextlib.suppress(Exception):
+                        loop.remove_signal_handler(sig)
+                for sig, prev in previous_handlers.items():
+                    with contextlib.suppress(Exception):
+                        signal.signal(sig, prev)
 
         if runtime_error is not None:
             raise runtime_error
@@ -176,4 +243,21 @@ async def run_worker_forever(
 
 def main() -> None:
     """Blocking CLI entrypoint launching the dedicated asynchronous worker process."""
-    asyncio.run(run_worker_forever())
+    early_signal_ref: list[int | None] = [None]
+    pre_handlers: dict[signal.Signals, Any] = {}
+
+    def _pre_loop_signal_handler(signum: int, _frame: Any) -> None:
+        if early_signal_ref[0] is None:
+            early_signal_ref[0] = signum
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(Exception):
+            pre_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _pre_loop_signal_handler)
+
+    try:
+        asyncio.run(run_worker_forever(early_signal_ref=early_signal_ref))
+    finally:
+        for sig, prev in pre_handlers.items():
+            with contextlib.suppress(Exception):
+                signal.signal(sig, prev)

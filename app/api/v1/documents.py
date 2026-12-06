@@ -21,7 +21,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import ReaderClosingStreamingResponse, get_current_user
 from app.core.config import Settings, get_settings
 from app.db.models.document_processing import ProcessingLifecycleStatus
 from app.db.models.user import User
@@ -484,12 +484,10 @@ async def download_document_endpoint(
                 extra={"document_id": str(document_id), "user_id": user_id_str},
             )
             raise
-        finally:
-            if not reader.closed:
-                reader.close()
 
-    return StreamingResponse(
+    return ReaderClosingStreamingResponse(
         content_iterator(),
+        reader=reader,
         status_code=status.HTTP_200_OK,
         media_type=doc.content_type,
         headers={

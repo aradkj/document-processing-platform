@@ -2409,18 +2409,18 @@ async def test_migration_fresh_database_chain_to_head() -> None:
         # Run complete migration chain from base to head
         await asyncio.to_thread(command.upgrade, cfg, "head")
 
-        # Verify exactly one head exists and matches 0017
+        # Verify exactly one head exists and matches 0018
         script = ScriptDirectory.from_config(cfg)
         heads = script.get_heads()
         assert len(heads) == 1
-        assert heads[0] == "0017_phase7_security_sharing"
+        assert heads[0] == "0018_phase8_admin_observability"
 
         # Verify isolated database tables and triggers exist
         isolated_engine = create_async_engine(isolated_url)
         async with isolated_engine.connect() as conn:
             # Check version
             res_ver = await conn.execute(text("SELECT version_num FROM alembic_version;"))
-            assert res_ver.scalar() == "0017_phase7_security_sharing"
+            assert res_ver.scalar() == "0018_phase8_admin_observability"
 
             # Check lifecycle and queue triggers exist
             res_trg = await conn.execute(

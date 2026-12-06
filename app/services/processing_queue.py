@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.correlation import get_correlation_id, validate_correlation_id
 from app.db.models.document import Document
 from app.db.models.document_processing import DocumentProcessing, ProcessingLifecycleStatus
 from app.db.models.processing_job import ProcessingJob, ProcessingJobStatus
@@ -106,6 +107,7 @@ class ClaimedJobLease:
     worker_id: str
     claimed_at: datetime
     lease_expires_at: datetime
+    correlation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +327,7 @@ class ProcessingQueueService:
         *,
         registry: ProcessorRegistry,
         max_attempts: int | None = None,
+        correlation_id: str | None = None,
     ) -> ProcessingJobSubmission:
         """Atomically create a pending DocumentProcessing and queued ProcessingJob."""
         attempts_limit = (
@@ -356,6 +359,7 @@ class ProcessingQueueService:
                     input_sha256=doc.sha256,
                 )
                 now = await _get_db_now(session)
+                resolved_corr = validate_correlation_id(correlation_id) or get_correlation_id()
                 job = ProcessingJob(
                     execution_id=execution.id,
                     document_id=doc.id,
@@ -364,6 +368,7 @@ class ProcessingQueueService:
                     max_attempts=attempts_limit,
                     available_at=now,
                     fencing_token=0,
+                    correlation_id=resolved_corr,
                     created_at=now,
                     updated_at=now,
                 )
@@ -586,6 +591,7 @@ class ProcessingQueueService:
                             worker_id=worker_id,
                             claimed_at=now,
                             lease_expires_at=lease_expires,
+                            correlation_id=job.correlation_id,
                         )
                     )
 

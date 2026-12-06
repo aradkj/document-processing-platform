@@ -13,11 +13,13 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.deps import (
+    ReaderClosingStreamingResponse,
     get_current_user,
     get_db_session_factory,
     get_malware_scanner,
 )
 from app.core.config import Settings, get_settings
+from app.core.logging import sanitize_text
 from app.db.models.audit_event import AuditOutcome
 from app.db.models.user import User
 from app.db.session import get_db_session
@@ -518,7 +520,11 @@ async def download_public_share_endpoint(
     try:
         reader = await storage.open(doc.storage_key)
     except (StorageObjectNotFoundError, StorageError) as exc:
-        logger.error("Shared document storage read failed for doc '%s': %s", doc.id, exc)
+        logger.error(
+            "Shared document storage read failed for doc '%s': %s",
+            doc.id,
+            sanitize_text(str(exc)),
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to retrieve shared document content.",
@@ -534,12 +540,15 @@ async def download_public_share_endpoint(
                     yield chunk
         except Exception as exc:
             logger.error(
-                "Streaming interruption during shared download for doc '%s': %s", doc.id, exc
+                "Streaming interruption during shared download for doc '%s': %s",
+                doc.id,
+                sanitize_text(str(exc)),
             )
             raise
 
-    return StreamingResponse(
+    return ReaderClosingStreamingResponse(
         _stream_chunks(),
+        reader=reader,
         media_type=doc.content_type,
         headers={
             "Content-Disposition": format_content_disposition(doc.original_filename),

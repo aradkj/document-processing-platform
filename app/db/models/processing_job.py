@@ -136,6 +136,7 @@ class ProcessingJob(Base):
             ),
         ),
         Index("ix_processing_jobs_document_id_status", "document_id", "status"),
+        Index("ix_processing_jobs_correlation_id", "correlation_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -217,6 +218,11 @@ class ProcessingJob(Base):
         nullable=True,
         default=None,
     )
+    correlation_id: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+    )
     admin_note: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
@@ -266,6 +272,7 @@ class ProcessingJob(Base):
         fencing_token: int = 0,
         last_error_code: str | None = None,
         last_error_message: str | None = None,
+        correlation_id: str | None = None,
         admin_note: str | None = None,
         completed_at: datetime | None = None,
         created_at: datetime | None = None,
@@ -290,6 +297,7 @@ class ProcessingJob(Base):
         self.fencing_token = fencing_token
         self.last_error_code = last_error_code
         self.last_error_message = last_error_message
+        self.correlation_id = correlation_id
         self.admin_note = admin_note
         self.completed_at = completed_at
         self.created_at = created_at or now

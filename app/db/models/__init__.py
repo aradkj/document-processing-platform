@@ -21,6 +21,7 @@ from app.db.models.role_permission import RolePermission
 from app.db.models.tag import Tag
 from app.db.models.user import User
 from app.db.models.user_role import UserRole
+from app.db.models.worker_heartbeat import WorkerHeartbeat, WorkerHeartbeatStatus
 
 __all__ = [
     "AuditEvent",
@@ -46,4 +47,6 @@ __all__ = [
     "Tag",
     "User",
     "UserRole",
+    "WorkerHeartbeat",
+    "WorkerHeartbeatStatus",
 ]

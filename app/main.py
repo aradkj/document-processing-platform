@@ -1,6 +1,7 @@
 """FastAPI application entrypoint."""
 
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -11,10 +12,16 @@ from starlette.middleware.base import RequestResponseEndpoint
 from app.api.health import router as health_router
 from app.api.v1 import api_v1_router
 from app.core.config import get_settings
-from app.core.logging import ShareTokenRedactionFilter, sanitize_text, setup_logging
+from app.core.correlation import (
+    reset_correlation_id,
+    resolve_request_correlation_id,
+    set_correlation_id,
+)
+from app.core.logging import install_share_token_redaction, sanitize_text, setup_logging
 from app.db.session import close_engine
 from app.processing.exceptions import OrchestrationShutdownError, _sanitize_message
 from app.processing.runtime import ProcessingRuntime
+from app.services.metrics import get_metrics_registry
 from app.storage import create_storage_backend
 
 logger = logging.getLogger(__name__)
@@ -157,9 +164,7 @@ authentication, and session management.
 def create_application() -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = get_settings()
-    redaction_filter = ShareTokenRedactionFilter()
-    for logger_name in ("app", "uvicorn.access", "uvicorn.error"):
-        logging.getLogger(logger_name).addFilter(redaction_filter)
+    install_share_token_redaction()
 
     app = FastAPI(
         title=settings.APP_NAME,
@@ -192,6 +197,29 @@ def create_application() -> FastAPI:
             "auto_configure": False,
         },
     )
+
+    @app.middleware("http")
+    async def observability_and_correlation_middleware(
+        request: Request,
+        call_next: RequestResponseEndpoint,
+    ) -> Response:
+        """Propagate validated correlation ID and record low-cardinality HTTP metrics."""
+        corr_id = resolve_request_correlation_id(request)
+        token = set_correlation_id(corr_id)
+        started_mono = time.monotonic()
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers.setdefault("X-Correlation-ID", corr_id)
+            return response
+        finally:
+            reset_correlation_id(token)
+            get_metrics_registry().record_http_request(
+                method=request.method,
+                status_code=status_code,
+                duration_seconds=time.monotonic() - started_mono,
+            )
 
     @app.middleware("http")
     async def security_headers_middleware(

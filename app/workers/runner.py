@@ -9,6 +9,7 @@ import time
 from datetime import UTC, timedelta
 from typing import Any
 
+from app.core.correlation import reset_correlation_id, set_correlation_id
 from app.db.models.document_processing import DocumentProcessing
 from app.processing.exceptions import _sanitize_message
 from app.services.processing_orchestrator import ProcessingOrchestrator
@@ -267,6 +268,7 @@ class ProcessingWorkerRunner:
         lease_lost = False
         job_finished = asyncio.Event()
         exec_task: asyncio.Task[Any] | None = None
+        corr_token = set_correlation_id(lease.correlation_id)
         claim_origin_mono = (
             claim_started_mono if claim_started_mono is not None else time.monotonic()
         )
@@ -456,6 +458,7 @@ class ProcessingWorkerRunner:
                     _sanitize_message(str(handle_exc)),
                 )
         finally:
+            reset_correlation_id(corr_token)
             job_finished.set()
             if not hb_task.done():
                 hb_task.cancel()

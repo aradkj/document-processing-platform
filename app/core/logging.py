@@ -6,6 +6,8 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.correlation import get_correlation_id
+
 # Sensitive pattern regexes to redact from messages and extra parameters
 SENSITIVE_PATTERNS = [
     re.compile(r"://([^:]+):([^@]+)@", re.IGNORECASE),  # DB connection strings with user:password
@@ -108,6 +110,9 @@ class StructuredJsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": safe_message,
         }
+        active_corr_id = get_correlation_id()
+        if active_corr_id is not None and "correlation_id" not in record.__dict__:
+            log_data["correlation_id"] = active_corr_id
 
         # Include exception info if available
         if record.exc_info:
@@ -151,17 +156,43 @@ class ShareTokenRedactionFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = redact_share_tokens(record.msg)
+        elif not record.args:
+            record.msg = redact_share_tokens(str(record.msg))
+
         if record.args:
             if isinstance(record.args, tuple):
                 record.args = tuple(
-                    redact_share_tokens(arg) if isinstance(arg, str) else arg for arg in record.args
+                    redact_share_tokens(str(arg)) if isinstance(arg, (str, BaseException)) else arg
+                    for arg in record.args
                 )
             elif isinstance(record.args, dict):
                 record.args = {
-                    k: redact_share_tokens(v) if isinstance(v, str) else v
+                    k: redact_share_tokens(str(v)) if isinstance(v, (str, BaseException)) else v
                     for k, v in record.args.items()
                 }
+
+        if isinstance(record.exc_text, str):
+            record.exc_text = redact_share_tokens(record.exc_text)
         return True
+
+
+def _add_filter_once(target: logging.Logger | logging.Handler, filt: logging.Filter) -> None:
+    """Attach a logging filter only if an instance of the same class is not already attached."""
+    if not any(type(existing) is type(filt) for existing in target.filters):
+        target.addFilter(filt)
+
+
+def install_share_token_redaction(
+    redaction_filter: ShareTokenRedactionFilter | None = None,
+) -> ShareTokenRedactionFilter:
+    """Attach ShareTokenRedactionFilter to application, uvicorn, and httpx loggers and handlers."""
+    filt = redaction_filter or ShareTokenRedactionFilter()
+    for logger_name in ("app", "uvicorn.access", "uvicorn.error", "httpx"):
+        target_logger = logging.getLogger(logger_name)
+        _add_filter_once(target_logger, filt)
+        for handler in target_logger.handlers:
+            _add_filter_once(handler, filt)
+    return filt
 
 
 def setup_logging(log_level: str = "INFO") -> None:
@@ -185,8 +216,5 @@ def setup_logging(log_level: str = "INFO") -> None:
 
     # Keep database engine logging reasonable and prevent leaking statements
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
-    access_logger = logging.getLogger("uvicorn.access")
-    access_logger.setLevel(logging.INFO)
-    access_logger.addFilter(redaction_filter)
-    logging.getLogger("app").addFilter(redaction_filter)
-    logging.getLogger("httpx").addFilter(redaction_filter)
+    logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+    install_share_token_redaction(redaction_filter)

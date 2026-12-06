@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from datetime import UTC, datetime, timedelta
+import math
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 from fastapi import Request
@@ -90,26 +91,28 @@ async def enforce_rate_limit(
                 else_=RateLimitBucket.expires_at,
             ),
         },
-    ).returning(RateLimitBucket.request_count, RateLimitBucket.expires_at)
+    ).returning(RateLimitBucket.request_count, RateLimitBucket.expires_at, db_now)
 
     async with session_factory() as session:
         res = await session.execute(upsert_stmt)
         row = res.one()
         count = int(row[0])
         expires_at: datetime = row[1]
+        db_current_time: datetime = row[2]
 
-        # Opportunistic bounded cleanup of expired buckets
+        # Opportunistic bounded cleanup of expired buckets without lock contention
         await session.execute(
             text(
                 "DELETE FROM rate_limit_buckets WHERE bucket_key IN ("
                 "SELECT bucket_key FROM rate_limit_buckets "
-                "WHERE expires_at < clock_timestamp() LIMIT 50)"
+                "WHERE expires_at < clock_timestamp() "
+                "ORDER BY expires_at ASC LIMIT 50 FOR UPDATE SKIP LOCKED)"
             )
         )
         await session.commit()
 
     if count > limit:
-        remaining = max(1, int((expires_at - datetime.now(UTC)).total_seconds()))
+        remaining = max(1, math.ceil((expires_at - db_current_time).total_seconds()))
         raise RateLimitExceededError(
             "Rate limit exceeded. Please retry later.",
             retry_after_seconds=remaining,

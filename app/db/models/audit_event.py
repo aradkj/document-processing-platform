@@ -36,6 +36,7 @@ class AuditEvent(Base):
         Index("ix_audit_events_document_id_created_at", "document_id", "created_at"),
         Index("ix_audit_events_actor_user_id_created_at", "actor_user_id", "created_at"),
         Index("ix_audit_events_event_type_created_at", "event_type", "created_at"),
+        Index("ix_audit_events_correlation_id_created_at", "correlation_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

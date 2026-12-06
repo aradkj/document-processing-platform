@@ -256,3 +256,134 @@ async def test_clamav_scanner_instream_protocol_clean_infected_timeout_unavailab
     dead_scanner = ClamAVScanner(host="127.0.0.1", port=port, timeout_seconds=0.5)
     res_unavail = await dead_scanner.scan_stream(_sample_chunks(), max_bytes=1024)
     assert res_unavail.outcome == ScanOutcome.ERROR
+
+
+@pytest.mark.asyncio
+async def test_clamav_scanner_malformed_response_and_cancellation() -> None:
+    """Malformed clamd responses fail closed (ERROR) and cancellation closes socket cleanly."""
+    import contextlib
+
+    server_mode = "malformed"
+    accepted_sockets: list[asyncio.StreamWriter] = []
+
+    async def handle_clamd(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        accepted_sockets.append(writer)
+        try:
+            await reader.readuntil(b"\x00")
+            if server_mode == "hang":
+                await asyncio.sleep(5.0)
+                return
+            while True:
+                len_hdr = await reader.readexactly(4)
+                (chunk_len,) = struct.unpack("!I", len_hdr)
+                if chunk_len == 0:
+                    break
+                await reader.readexactly(chunk_len)
+
+            if server_mode == "malformed":
+                writer.write(b"stream: GARBAGE_UNEXPECTED\x00")
+            elif server_mode == "empty":
+                writer.write(b"\x00")
+            elif server_mode == "eof":
+                writer.close()
+                return
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle_clamd, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def _sample_chunks() -> AsyncIterator[bytes]:
+        yield b"payload"
+
+    try:
+        scanner = ClamAVScanner(host="127.0.0.1", port=port, timeout_seconds=1.0)
+
+        server_mode = "malformed"
+        res_mal = await scanner.scan_stream(_sample_chunks(), max_bytes=1024)
+        assert res_mal.outcome == ScanOutcome.ERROR
+
+        server_mode = "empty"
+        res_empty = await scanner.scan_stream(_sample_chunks(), max_bytes=1024)
+        assert res_empty.outcome == ScanOutcome.ERROR
+
+        server_mode = "eof"
+        res_eof = await scanner.scan_stream(_sample_chunks(), max_bytes=1024)
+        assert res_eof.outcome == ScanOutcome.ERROR
+
+        server_mode = "hang"
+        task = asyncio.create_task(scanner.scan_stream(_sample_chunks(), max_bytes=1024))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        for w in accepted_sockets:
+            with contextlib.suppress(Exception):
+                w.close()
+    finally:
+        server.close()
+        await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+
+
+def test_share_token_redaction_certification_all_paths() -> None:
+    """Certify ShareTokenRedactionFilter & StructuredJsonFormatter across all log paths."""
+    import io
+    import json
+    import logging
+
+    from app.core.logging import (
+        ShareTokenRedactionFilter,
+        StructuredJsonFormatter,
+        install_share_token_redaction,
+    )
+
+    secret_token = "Phase72CertSecretToken_XYZ123456"
+    filt = install_share_token_redaction(ShareTokenRedactionFilter())
+
+    # 1. Direct attached handler (propagate=False) on uvicorn.access, uvicorn.error, app, httpx
+    for name in ("app.test_direct", "uvicorn.access", "uvicorn.error", "httpx"):
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        handler.setFormatter(StructuredJsonFormatter())
+        target = logging.getLogger(name)
+        old_level = target.level
+        old_propagate = target.propagate
+        target.setLevel(logging.INFO)
+        target.propagate = False
+        target.addHandler(handler)
+        try:
+            install_share_token_redaction(filt)
+            # Tuple args (like uvicorn.access)
+            target.info(
+                '%s - "%s %s HTTP/1.1" %d',
+                "127.0.0.1",
+                "GET",
+                f"/api/v1/shares/{secret_token}/download",
+                200,
+            )
+            # Dict args
+            target.info("Request path=%(path)s", {"path": f"/api/v1/shares/{secret_token}"})
+            # Exception object in args
+            target.error("Failed: %s", ValueError(f"bad /api/v1/shares/{secret_token}"))
+            # Exception object as msg
+            target.error(RuntimeError(f"boom /api/v1/shares/{secret_token}"))
+            # exc_info
+            try:
+                raise RuntimeError(f"trace /api/v1/shares/{secret_token}")
+            except RuntimeError:
+                target.exception("Unhandled error")
+
+            output = buf.getvalue()
+            assert secret_token not in output
+            assert "[redacted_token]" in output
+            for line in output.strip().splitlines():
+                parsed = json.loads(line)
+                assert secret_token not in json.dumps(parsed)
+        finally:
+            target.removeHandler(handler)
+            target.setLevel(old_level)
+            target.propagate = old_propagate

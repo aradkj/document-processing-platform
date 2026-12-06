@@ -198,6 +198,17 @@ async def revoke_share(
     correlation_id: str | None = None,
 ) -> DocumentShare:
     """Revoke a single share immediately using PostgreSQL clock_timestamp()."""
+    # Acquire Document lock before DocumentShare to preserve canonical Document -> DocumentShare
+    # lock order across revoke_share, revoke_all_document_shares, access_shared_document,
+    # and audit_events foreign-key checks.
+    doc_res = await session.execute(
+        select(Document.id)
+        .where(Document.id == document_id, Document.user_id == user_id)
+        .with_for_update()
+    )
+    if doc_res.scalar_one_or_none() is None:
+        raise ShareNotFoundError("Share not found.")
+
     res = await session.execute(
         select(DocumentShare)
         .where(
@@ -292,10 +303,17 @@ async def access_shared_document(
 
     token_hash = hash_share_token(raw_token)
 
+    # Acquire FOR SHARE on Document before touching DocumentShare so that:
+    # 1. Quarantine (scan_document_content), deletion (delete_document), share creation,
+    #    and revoke_all (all using FOR UPDATE on Document) serialize cleanly against
+    #    public authorization, preventing TOCTOU access to newly quarantined/deleted docs.
+    # 2. All multi-table paths follow canonical Document -> DocumentShare lock ordering,
+    #    preventing deadlocks while allowing concurrent public reads via FOR SHARE.
     lookup_res = await session.execute(
         select(DocumentShare, Document)
         .join(Document, Document.id == DocumentShare.document_id)
         .where(DocumentShare.token_hash == token_hash)
+        .with_for_update(read=True, of=Document)
     )
     pair = lookup_res.one_or_none()
     if pair is None:
