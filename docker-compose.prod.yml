@@ -1,0 +1,198 @@
+# Production-hardened deployment topology for Document Processing Platform.
+# Usage:
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+# Prerequisites:
+#   - Supply all production secrets via environment or secret manager (never commit .env.prod).
+#   - Place a TLS-terminating reverse proxy in front of `api` (port 8000) that redacts
+#     `/api/v1/shares/<token>` in proxy access logs and sanitizes X-Forwarded-For.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_private
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 2g
+    cpus: "2.0"
+    pids_limit: 256
+
+  clamav:
+    image: clamav/clamav:1.4
+    restart: unless-stopped
+    volumes:
+      - clamav_db:/var/lib/clamav
+    networks:
+      - backend_private
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    mem_limit: 2g
+    cpus: "1.5"
+    pids_limit: 128
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      APP_ENV: production
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL is required}
+    networks:
+      - backend_private
+    mem_limit: 512m
+    pids_limit: 64
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    stop_grace_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clamav:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: ${APP_NAME:-Document Processing Platform}
+      APP_ENV: production
+      DEBUG: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      RATE_LIMIT_HMAC_SECRET: ${RATE_LIMIT_HMAC_SECRET:?RATE_LIMIT_HMAC_SECRET is required}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:?FRONTEND_BASE_URL is required}
+      SMTP_HOST: ${SMTP_HOST:?SMTP_HOST is required}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:?SMTP_FROM_EMAIL is required}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      STORAGE_BACKEND: local
+      STORAGE_LOCAL_ROOT: /app/storage_data
+      MALWARE_SCAN_ENABLED: "true"
+      CLAMD_HOST: clamav
+      CLAMD_PORT: "3310"
+      SHARE_REQUIRE_CLEAN_SCAN: "true"
+      TRUSTED_PROXY_HEADERS: ${TRUSTED_PROXY_HEADERS:-false}
+      ENABLE_HSTS: ${ENABLE_HSTS:-true}
+    volumes:
+      - storage_data:/app/storage_data
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    networks:
+      - frontend_proxy
+      - backend_private
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    mem_limit: 1g
+    cpus: "2.0"
+    pids_limit: 256
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    stop_grace_period: 45s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["python", "-u", "-m", "app.workers"]
+    environment:
+      APP_NAME: ${APP_NAME:-Document Processing Platform}
+      APP_ENV: production
+      DEBUG: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      RATE_LIMIT_HMAC_SECRET: ${RATE_LIMIT_HMAC_SECRET:?RATE_LIMIT_HMAC_SECRET is required}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:?FRONTEND_BASE_URL is required}
+      SMTP_HOST: ${SMTP_HOST:?SMTP_HOST is required}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:?SMTP_FROM_EMAIL is required}
+      STORAGE_BACKEND: local
+      STORAGE_LOCAL_ROOT: /app/storage_data
+      MALWARE_SCAN_ENABLED: "true"
+      CLAMD_HOST: clamav
+      CLAMD_PORT: "3310"
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS: ${WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS:-30.0}
+    volumes:
+      - storage_data:/app/storage_data
+    networks:
+      - backend_private
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; cmd = pathlib.Path('/proc/1/cmdline').read_bytes(); assert b'app.workers' in cmd"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    mem_limit: 2g
+    cpus: "2.0"
+    pids_limit: 256
+
+networks:
+  frontend_proxy:
+    driver: bridge
+  backend_private:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+    driver: local
+  storage_data:
+    driver: local
+  clamav_db:
+    driver: local

@@ -6,20 +6,23 @@ import logging
 import random
 import secrets
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.ai.exceptions import AIError, sanitize_ai_error_message
 from app.core.config import Settings, get_settings
 from app.core.correlation import get_correlation_id, validate_correlation_id
+from app.db.models.ai_execution import AIExecution, AILifecycleStatus
 from app.db.models.document import Document
 from app.db.models.document_processing import DocumentProcessing, ProcessingLifecycleStatus
-from app.db.models.processing_job import ProcessingJob, ProcessingJobStatus
+from app.db.models.processing_job import ProcessingJob, ProcessingJobStatus, ProcessingJobType
 from app.processing.exceptions import (
     CorruptedDocumentError,
     EncryptedDocumentError,
@@ -98,7 +101,7 @@ class ClaimedJobLease:
     """Snapshot of an active fenced lease returned to a claiming worker."""
 
     job_id: uuid.UUID
-    execution_id: uuid.UUID
+    execution_id: uuid.UUID | None
     document_id: uuid.UUID
     attempt_count: int
     max_attempts: int
@@ -108,6 +111,8 @@ class ClaimedJobLease:
     claimed_at: datetime
     lease_expires_at: datetime
     correlation_id: str | None = None
+    job_type: str = ProcessingJobType.DOCUMENT_PROCESSING.value
+    ai_execution_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +127,14 @@ class StaleRecoverySummary:
 
 
 def classify_processing_error(exc: BaseException) -> RetryDisposition:
-    """Classify processing/infra exceptions into permanent vs transient retryable outcomes."""
+    """Classify processing, AI/OCR, and infra exceptions into permanent vs retryable."""
+    if isinstance(exc, AIError):
+        return RetryDisposition(
+            retryable=bool(exc.retryable),
+            error_code=exc.code,
+            error_message=sanitize_ai_error_message(exc.safe_message),
+            category="ai_transient" if exc.retryable else "ai_permanent",
+        )
     # Permanent validation/document/domain errors (must not retry)
     if isinstance(exc, DocumentPendingDeletionError):
         return RetryDisposition(
@@ -307,6 +319,39 @@ async def _get_db_now(session: AsyncSession) -> datetime:
     return db_now.astimezone(UTC)
 
 
+async def _terminate_ai_execution(
+    ai_exec: AIExecution,
+    *,
+    now: datetime,
+    cancel: bool,
+    error_code: str = "AI_EXECUTION_FAILED",
+    error_message: str = "AI execution failed.",
+) -> None:
+    """Transition an active AIExecution to terminal cancelled or failed respecting trigger rules."""
+    if ai_exec.status not in (
+        AILifecycleStatus.PENDING.value,
+        AILifecycleStatus.RUNNING.value,
+    ):
+        return
+    if cancel:
+        ai_exec.status = AILifecycleStatus.CANCELLED.value
+        ai_exec.finished_at = now
+        ai_exec.result = None
+        ai_exec.error_code = None
+        ai_exec.error_message = None
+        ai_exec.updated_at = now
+        return
+
+    if ai_exec.started_at is None:
+        ai_exec.started_at = now
+    ai_exec.status = AILifecycleStatus.FAILED.value
+    ai_exec.finished_at = now
+    ai_exec.result = None
+    ai_exec.error_code = _normalize_error_code(error_code)
+    ai_exec.error_message = sanitize_ai_error_message(error_message)
+    ai_exec.updated_at = now
+
+
 class ProcessingQueueService:
     """PostgreSQL-native durable queue service managing job lifecycle, fencing, and recovery."""
 
@@ -479,13 +524,9 @@ class ProcessingQueueService:
                     )
                     .on_conflict_do_nothing(
                         index_elements=["execution_id"],
-                        index_where=ProcessingJob.__table__.c.status.in_(
-                            [
-                                ProcessingJobStatus.QUEUED.value,
-                                ProcessingJobStatus.RETRY_SCHEDULED.value,
-                                ProcessingJobStatus.CLAIMED.value,
-                                ProcessingJobStatus.COMPLETED.value,
-                            ]
+                        index_where=text(
+                            "execution_id IS NOT NULL "
+                            "AND status IN ('queued', 'retry_scheduled', 'claimed', 'completed')"
                         ),
                     )
                 )
@@ -517,12 +558,122 @@ class ProcessingQueueService:
                 await session.rollback()
                 raise
 
+    async def enqueue_existing_ai_execution(
+        self,
+        ai_execution_id: uuid.UUID,
+        *,
+        job_type: ProcessingJobType,
+        max_attempts: int | None = None,
+    ) -> tuple[AIExecution, ProcessingJob, bool]:
+        """Idempotently enqueue an existing pending AIExecution into processing_jobs."""
+        if job_type == ProcessingJobType.DOCUMENT_PROCESSING:
+            raise ProcessingValidationError("AI execution job_type cannot be document_processing.")
+        attempts_limit = (
+            max_attempts if max_attempts is not None else self._settings.AI_MAX_ATTEMPTS
+        )
+        if attempts_limit < 1:
+            raise ProcessingValidationError("max_attempts must be at least 1.")
+
+        async with self._session_factory() as session:
+            try:
+                ai_exec = (
+                    await session.execute(
+                        select(AIExecution).where(AIExecution.id == ai_execution_id)
+                    )
+                ).scalar_one_or_none()
+                if ai_exec is None:
+                    raise ProcessingExecutionNotFoundError(
+                        f"AI execution '{ai_execution_id}' not found."
+                    )
+
+                doc = (
+                    await session.execute(
+                        select(Document).where(Document.id == ai_exec.document_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if doc is None:
+                    raise DocumentNotFoundError(f"Document '{ai_exec.document_id}' not found.")
+                if doc.deletion_pending_at is not None:
+                    raise DocumentPendingDeletionError("Document is pending deletion.")
+
+                ai_exec = (
+                    await session.execute(
+                        select(AIExecution)
+                        .where(AIExecution.id == ai_execution_id)
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                if ai_exec.status != AILifecycleStatus.PENDING.value:
+                    raise ProcessingTerminalStateError(
+                        f"AI execution '{ai_execution_id}' is in status '{ai_exec.status}', "
+                        "not 'pending'."
+                    )
+
+                db_now = await _get_db_now(session)
+                new_id = uuid.uuid4()
+                corr_id = ai_exec.correlation_id or validate_correlation_id(get_correlation_id())
+                stmt = (
+                    pg_insert(ProcessingJob)
+                    .values(
+                        id=new_id,
+                        execution_id=None,
+                        ai_execution_id=ai_exec.id,
+                        job_type=job_type.value,
+                        document_id=doc.id,
+                        status=ProcessingJobStatus.QUEUED.value,
+                        attempt_count=0,
+                        max_attempts=attempts_limit,
+                        available_at=db_now,
+                        fencing_token=0,
+                        correlation_id=corr_id,
+                        created_at=db_now,
+                        updated_at=db_now,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=["ai_execution_id"],
+                        index_where=text(
+                            "ai_execution_id IS NOT NULL "
+                            "AND status IN ('queued', 'retry_scheduled', 'claimed', 'completed')"
+                        ),
+                    )
+                )
+                await session.execute(stmt)
+                persisted = (
+                    await session.execute(
+                        select(ProcessingJob).where(
+                            ProcessingJob.ai_execution_id == ai_exec.id,
+                            ProcessingJob.status.in_(
+                                (
+                                    ProcessingJobStatus.QUEUED.value,
+                                    ProcessingJobStatus.RETRY_SCHEDULED.value,
+                                    ProcessingJobStatus.CLAIMED.value,
+                                    ProcessingJobStatus.COMPLETED.value,
+                                )
+                            ),
+                        )
+                    )
+                ).scalar_one()
+                await session.commit()
+                _ = ai_exec.id, persisted.id, persisted.created_at, persisted.updated_at
+                session.expunge(ai_exec)
+                session.expunge(persisted)
+                return ai_exec, persisted, (persisted.id == new_id)
+            except IntegrityError as exc:
+                await session.rollback()
+                raise DuplicateQueueJobError(
+                    f"Active queue job already exists for AI execution '{ai_execution_id}'."
+                ) from exc
+            except Exception:
+                await session.rollback()
+                raise
+
     async def claim_next_jobs(
         self,
         *,
         worker_id: str,
         limit: int = 1,
         lease_duration_seconds: float | None = None,
+        job_types: Sequence[str] | None = None,
     ) -> list[ClaimedJobLease]:
         """Atomically claim up to `limit` due jobs using SELECT ... FOR UPDATE SKIP LOCKED."""
         if limit < 1:
@@ -537,21 +688,36 @@ class ProcessingQueueService:
 
         async with self._session_factory() as session:
             try:
+                filters = [
+                    ProcessingJob.status.in_(
+                        (
+                            ProcessingJobStatus.QUEUED.value,
+                            ProcessingJobStatus.RETRY_SCHEDULED.value,
+                        )
+                    ),
+                    ProcessingJob.available_at <= func.clock_timestamp(),
+                    ProcessingJob.attempt_count < ProcessingJob.max_attempts,
+                    Document.deletion_pending_at.is_(None),
+                ]
+                if job_types is not None:
+                    allowed = tuple(job_types)
+                    if not allowed:
+                        return []
+                    filters.append(ProcessingJob.job_type.in_(allowed))
+
+                lane_priority = case(
+                    (ProcessingJob.job_type == ProcessingJobType.DOCUMENT_PROCESSING.value, 0),
+                    else_=1,
+                )
                 stmt = (
                     select(ProcessingJob)
                     .join(Document, Document.id == ProcessingJob.document_id)
-                    .where(
-                        ProcessingJob.status.in_(
-                            (
-                                ProcessingJobStatus.QUEUED.value,
-                                ProcessingJobStatus.RETRY_SCHEDULED.value,
-                            )
-                        ),
-                        ProcessingJob.available_at <= func.clock_timestamp(),
-                        ProcessingJob.attempt_count < ProcessingJob.max_attempts,
-                        Document.deletion_pending_at.is_(None),
+                    .where(*filters)
+                    .order_by(
+                        lane_priority.asc(),
+                        ProcessingJob.available_at.asc(),
+                        ProcessingJob.created_at.asc(),
                     )
-                    .order_by(ProcessingJob.available_at.asc(), ProcessingJob.created_at.asc())
                     .limit(limit)
                     .with_for_update(of=ProcessingJob, skip_locked=True)
                 )
@@ -592,6 +758,8 @@ class ProcessingQueueService:
                             claimed_at=now,
                             lease_expires_at=lease_expires,
                             correlation_id=job.correlation_id,
+                            job_type=job.job_type,
+                            ai_execution_id=job.ai_execution_id,
                         )
                     )
 
@@ -706,31 +874,47 @@ class ProcessingQueueService:
             try:
                 job_lookup = (
                     await session.execute(
-                        select(ProcessingJob.document_id, ProcessingJob.execution_id).where(
-                            ProcessingJob.id == job_id
-                        )
+                        select(
+                            ProcessingJob.document_id,
+                            ProcessingJob.execution_id,
+                            ProcessingJob.ai_execution_id,
+                        ).where(ProcessingJob.id == job_id)
                     )
                 ).first()
                 if job_lookup is None:
                     raise JobLeaseLostError(f"Processing job '{job_id}' not found.")
 
-                doc_id, exec_id = job_lookup
+                doc_id, exec_id, ai_exec_id = job_lookup
                 await session.execute(
                     select(Document).where(Document.id == doc_id).with_for_update()
                 )
-                exec_res = await session.execute(
-                    select(DocumentProcessing)
-                    .where(DocumentProcessing.id == exec_id)
-                    .with_for_update()
-                )
-                execution = exec_res.scalar_one_or_none()
-                if (
-                    execution is None
-                    or execution.status != ProcessingLifecycleStatus.SUCCEEDED.value
-                ):
-                    raise ProcessingTerminalStateError(
-                        "Cannot mark job completed because execution is not succeeded."
-                    )
+                if ai_exec_id is not None:
+                    ai_exec = (
+                        await session.execute(
+                            select(AIExecution)
+                            .where(AIExecution.id == ai_exec_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if ai_exec is None or ai_exec.status != AILifecycleStatus.SUCCEEDED.value:
+                        raise ProcessingTerminalStateError(
+                            "Cannot mark job completed because AI execution is not succeeded."
+                        )
+                else:
+                    execution = (
+                        await session.execute(
+                            select(DocumentProcessing)
+                            .where(DocumentProcessing.id == exec_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if (
+                        execution is None
+                        or execution.status != ProcessingLifecycleStatus.SUCCEEDED.value
+                    ):
+                        raise ProcessingTerminalStateError(
+                            "Cannot mark job completed because execution is not succeeded."
+                        )
 
                 job = await self.mark_claimed_completed_in_session(
                     session,
@@ -763,6 +947,7 @@ class ProcessingQueueService:
                         select(
                             ProcessingJob.document_id,
                             ProcessingJob.execution_id,
+                            ProcessingJob.ai_execution_id,
                             ProcessingJob.attempt_count,
                             ProcessingJob.max_attempts,
                         ).where(ProcessingJob.id == job_id)
@@ -771,20 +956,31 @@ class ProcessingQueueService:
                 if lookup is None:
                     raise JobLeaseLostError(f"Processing job '{job_id}' no longer exists.")
 
-                doc_id, exec_id, _, _ = lookup
-                # Canonical lock ordering: Document -> DocumentProcessing -> ProcessingJob
+                doc_id, exec_id, ai_exec_id, _, _ = lookup
+                # Canonical lock ordering: Document -> Execution -> ProcessingJob
                 doc = (
                     await session.execute(
                         select(Document).where(Document.id == doc_id).with_for_update()
                     )
                 ).scalar_one_or_none()
-                execution = (
-                    await session.execute(
-                        select(DocumentProcessing)
-                        .where(DocumentProcessing.id == exec_id)
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
+                execution: DocumentProcessing | None = None
+                ai_exec: AIExecution | None = None
+                if exec_id is not None:
+                    execution = (
+                        await session.execute(
+                            select(DocumentProcessing)
+                            .where(DocumentProcessing.id == exec_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                if ai_exec_id is not None:
+                    ai_exec = (
+                        await session.execute(
+                            select(AIExecution)
+                            .where(AIExecution.id == ai_exec_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
                 job = (
                     await session.execute(
                         select(ProcessingJob).where(ProcessingJob.id == job_id).with_for_update()
@@ -808,11 +1004,11 @@ class ProcessingQueueService:
                 clean_code = _normalize_error_code(disposition.error_code)
                 clean_msg = _sanitize_message(disposition.error_message)
 
-                # If execution already succeeded concurrently (crash recovery), complete queue job
-                if (
+                exec_succeeded = (
                     execution is not None
                     and execution.status == ProcessingLifecycleStatus.SUCCEEDED.value
-                ):
+                ) or (ai_exec is not None and ai_exec.status == AILifecycleStatus.SUCCEEDED.value)
+                if exec_succeeded:
                     job.status = ProcessingJobStatus.COMPLETED.value
                     job.completed_at = now
                     job.lease_expires_at = None
@@ -822,10 +1018,16 @@ class ProcessingQueueService:
                     return job
 
                 doc_pending_deletion = doc is None or doc.deletion_pending_at is not None
-                exec_is_terminal_non_success = execution is None or execution.status in (
-                    ProcessingLifecycleStatus.FAILED.value,
-                    ProcessingLifecycleStatus.CANCELLED.value,
-                )
+                if ai_exec_id is not None:
+                    exec_is_terminal_non_success = ai_exec is None or ai_exec.status in (
+                        AILifecycleStatus.FAILED.value,
+                        AILifecycleStatus.CANCELLED.value,
+                    )
+                else:
+                    exec_is_terminal_non_success = execution is None or execution.status in (
+                        ProcessingLifecycleStatus.FAILED.value,
+                        ProcessingLifecycleStatus.CANCELLED.value,
+                    )
 
                 should_retry = (
                     disposition.retryable
@@ -866,7 +1068,7 @@ class ProcessingQueueService:
                 job.last_error_message = clean_msg
                 job.updated_at = now
 
-                if execution is not None:
+                if execution is not None and exec_id is not None:
                     exec_status = ProcessingLifecycleStatus(execution.status)
                     if doc_pending_deletion and exec_status in (
                         ProcessingLifecycleStatus.PENDING,
@@ -892,6 +1094,14 @@ class ProcessingQueueService:
                             error_code=clean_code,
                             error_message=clean_msg,
                         )
+                elif ai_exec is not None:
+                    await _terminate_ai_execution(
+                        ai_exec,
+                        now=now,
+                        cancel=doc_pending_deletion,
+                        error_code=clean_code,
+                        error_message=clean_msg,
+                    )
 
                 await session.commit()
                 return job
@@ -956,6 +1166,7 @@ class ProcessingQueueService:
                         ProcessingJob.id,
                         ProcessingJob.document_id,
                         ProcessingJob.execution_id,
+                        ProcessingJob.ai_execution_id,
                     )
                     .where(
                         ProcessingJob.status == ProcessingJobStatus.CLAIMED.value,
@@ -972,6 +1183,7 @@ class ProcessingQueueService:
                         ProcessingJob.id,
                         ProcessingJob.document_id,
                         ProcessingJob.execution_id,
+                        ProcessingJob.ai_execution_id,
                     )
                     .join(Document, Document.id == ProcessingJob.document_id)
                     .where(
@@ -994,12 +1206,13 @@ class ProcessingQueueService:
         deletion_cancelled = 0
 
         # Recover each candidate in a short canonical-lock-ordered transaction
-        for job_id, doc_id, exec_id in expired_rows:
+        for job_id, doc_id, exec_id, ai_exec_id in expired_rows:
             scanned += 1
             outcome = await self._recover_single_candidate(
                 job_id=job_id,
                 document_id=doc_id,
                 execution_id=exec_id,
+                ai_execution_id=ai_exec_id,
             )
             if outcome == "rescheduled":
                 rescheduled += 1
@@ -1010,12 +1223,13 @@ class ProcessingQueueService:
             elif outcome == "deletion_cancelled":
                 deletion_cancelled += 1
 
-        for job_id, doc_id, exec_id in orphan_deletion_rows:
+        for job_id, doc_id, exec_id, ai_exec_id in orphan_deletion_rows:
             scanned += 1
             outcome = await self._cancel_orphan_deletion_job(
                 job_id=job_id,
                 document_id=doc_id,
                 execution_id=exec_id,
+                ai_execution_id=ai_exec_id,
             )
             if outcome == "deletion_cancelled":
                 deletion_cancelled += 1
@@ -1044,24 +1258,36 @@ class ProcessingQueueService:
         *,
         job_id: uuid.UUID,
         document_id: uuid.UUID,
-        execution_id: uuid.UUID,
+        execution_id: uuid.UUID | None,
+        ai_execution_id: uuid.UUID | None = None,
         check_expiry_at: datetime | None = None,
     ) -> str | None:
         async with self._session_factory() as session:
             try:
-                # Canonical lock ordering: Document -> DocumentProcessing -> ProcessingJob
+                # Canonical lock ordering: Document -> Execution -> ProcessingJob
                 doc = (
                     await session.execute(
                         select(Document).where(Document.id == document_id).with_for_update()
                     )
                 ).scalar_one_or_none()
-                execution = (
-                    await session.execute(
-                        select(DocumentProcessing)
-                        .where(DocumentProcessing.id == execution_id)
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
+                execution: DocumentProcessing | None = None
+                ai_exec: AIExecution | None = None
+                if execution_id is not None:
+                    execution = (
+                        await session.execute(
+                            select(DocumentProcessing)
+                            .where(DocumentProcessing.id == execution_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                if ai_execution_id is not None:
+                    ai_exec = (
+                        await session.execute(
+                            select(AIExecution)
+                            .where(AIExecution.id == ai_execution_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
                 job = (
                     await session.execute(
                         select(ProcessingJob).where(ProcessingJob.id == job_id).with_for_update()
@@ -1078,7 +1304,6 @@ class ProcessingQueueService:
                 now = await _get_db_now(session)
                 expiry_threshold = check_expiry_at if check_expiry_at is not None else now
                 if job.lease_expires_at is None or job.lease_expires_at > expiry_threshold:
-                    # Renewed or reclaimed concurrently by another healthy worker/recovery loop
                     await session.rollback()
                     return None
 
@@ -1086,7 +1311,7 @@ class ProcessingQueueService:
                 if (
                     execution is not None
                     and execution.status == ProcessingLifecycleStatus.SUCCEEDED.value
-                ):
+                ) or (ai_exec is not None and ai_exec.status == AILifecycleStatus.SUCCEEDED.value):
                     job.status = ProcessingJobStatus.COMPLETED.value
                     job.completed_at = now
                     job.lease_expires_at = None
@@ -1096,15 +1321,22 @@ class ProcessingQueueService:
                     return "completed"
 
                 if doc is None or doc.deletion_pending_at is not None:
-                    if execution is not None and execution.status in (
-                        ProcessingLifecycleStatus.PENDING.value,
-                        ProcessingLifecycleStatus.RUNNING.value,
+                    if (
+                        execution is not None
+                        and execution_id is not None
+                        and execution.status
+                        in (
+                            ProcessingLifecycleStatus.PENDING.value,
+                            ProcessingLifecycleStatus.RUNNING.value,
+                        )
                     ):
                         await self._lifecycle.cancel_execution(
                             session,
                             execution_id,
                             reason="Document is pending deletion during stale lease recovery.",
                         )
+                    if ai_exec is not None:
+                        await _terminate_ai_execution(ai_exec, now=now, cancel=True)
                     job.status = ProcessingJobStatus.DEAD.value
                     job.completed_at = now
                     job.lease_expires_at = None
@@ -1115,17 +1347,26 @@ class ProcessingQueueService:
                     await session.commit()
                     return "deletion_cancelled"
 
+                term_err: tuple[str | None, str | None] | None = None
                 if execution is not None and execution.status in (
                     ProcessingLifecycleStatus.FAILED.value,
                     ProcessingLifecycleStatus.CANCELLED.value,
                 ):
+                    term_err = (execution.error_code, execution.error_message)
+                elif ai_exec is not None and ai_exec.status in (
+                    AILifecycleStatus.FAILED.value,
+                    AILifecycleStatus.CANCELLED.value,
+                ):
+                    term_err = (ai_exec.error_code, ai_exec.error_message)
+
+                if term_err is not None:
                     job.status = ProcessingJobStatus.DEAD.value
                     job.completed_at = now
                     job.lease_expires_at = None
                     job.claim_token = None
-                    job.last_error_code = execution.error_code or "EXECUTION_TERMINATED"
+                    job.last_error_code = term_err[0] or "EXECUTION_TERMINATED"
                     job.last_error_message = _sanitize_message(
-                        execution.error_message or "Execution already reached terminal failure."
+                        term_err[1] or "Execution already reached terminal failure."
                     )
                     job.updated_at = now
                     await session.commit()
@@ -1166,7 +1407,7 @@ class ProcessingQueueService:
                 job.last_error_message = dead_msg
                 job.updated_at = now
 
-                if execution is not None:
+                if execution is not None and execution_id is not None:
                     exec_status = ProcessingLifecycleStatus(execution.status)
                     if exec_status == ProcessingLifecycleStatus.PENDING:
                         await self._lifecycle.start_execution(session, execution_id)
@@ -1183,6 +1424,14 @@ class ProcessingQueueService:
                             error_code=dead_code,
                             error_message=dead_msg,
                         )
+                elif ai_exec is not None:
+                    await _terminate_ai_execution(
+                        ai_exec,
+                        now=now,
+                        cancel=False,
+                        error_code=dead_code,
+                        error_message=dead_msg,
+                    )
 
                 await session.commit()
                 return "dead"
@@ -1200,7 +1449,8 @@ class ProcessingQueueService:
         *,
         job_id: uuid.UUID,
         document_id: uuid.UUID,
-        execution_id: uuid.UUID,
+        execution_id: uuid.UUID | None,
+        ai_execution_id: uuid.UUID | None = None,
     ) -> str | None:
         async with self._session_factory() as session:
             try:
@@ -1209,13 +1459,24 @@ class ProcessingQueueService:
                         select(Document).where(Document.id == document_id).with_for_update()
                     )
                 ).scalar_one_or_none()
-                execution = (
-                    await session.execute(
-                        select(DocumentProcessing)
-                        .where(DocumentProcessing.id == execution_id)
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
+                execution: DocumentProcessing | None = None
+                ai_exec: AIExecution | None = None
+                if execution_id is not None:
+                    execution = (
+                        await session.execute(
+                            select(DocumentProcessing)
+                            .where(DocumentProcessing.id == execution_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                if ai_execution_id is not None:
+                    ai_exec = (
+                        await session.execute(
+                            select(AIExecution)
+                            .where(AIExecution.id == ai_execution_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
                 job = (
                     await session.execute(
                         select(ProcessingJob).where(ProcessingJob.id == job_id).with_for_update()
@@ -1233,15 +1494,22 @@ class ProcessingQueueService:
                     return None
 
                 now = await _get_db_now(session)
-                if execution is not None and execution.status in (
-                    ProcessingLifecycleStatus.PENDING.value,
-                    ProcessingLifecycleStatus.RUNNING.value,
+                if (
+                    execution is not None
+                    and execution_id is not None
+                    and execution.status
+                    in (
+                        ProcessingLifecycleStatus.PENDING.value,
+                        ProcessingLifecycleStatus.RUNNING.value,
+                    )
                 ):
                     await self._lifecycle.cancel_execution(
                         session,
                         execution_id,
                         reason="Document is pending deletion before execution started.",
                     )
+                if ai_exec is not None:
+                    await _terminate_ai_execution(ai_exec, now=now, cancel=True)
 
                 job.status = ProcessingJobStatus.DEAD.value
                 job.completed_at = now

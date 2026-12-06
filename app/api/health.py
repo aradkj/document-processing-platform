@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, status
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Health"])
 
-# Default timeout in seconds for readiness check dependency probes
+# Bounded total timeout across all readiness dependency checks
 READINESS_TIMEOUT_SECONDS = 3.0
 
 
@@ -41,7 +42,7 @@ async def health_check() -> dict[str, str]:
     }
 
 
-async def _probe_storage(request: Request) -> str:
+async def _probe_storage(request: Request, *, timeout_seconds: float) -> str:
     """Verify configured storage backend responsiveness without leaking internals."""
     override = request.app.dependency_overrides.get(get_storage)
     storage: StorageBackend | None = None
@@ -55,10 +56,10 @@ async def _probe_storage(request: Request) -> str:
         return "uninitialized"
 
     try:
-        # Probe with a synthetic valid 32-hex key; exists() must return bool cleanly
+        # Read-only existence probe on an unreachable synthetic 32-hex key
         await asyncio.wait_for(
             storage.exists("0" * 32),
-            timeout=READINESS_TIMEOUT_SECONDS,
+            timeout=max(0.05, timeout_seconds),
         )
         return "connected"
     except TimeoutError:
@@ -69,30 +70,51 @@ async def _probe_storage(request: Request) -> str:
         return "unavailable"
 
 
+async def _probe_clamav(*, host: str, port: int, timeout_seconds: float) -> str:
+    """Run a bounded zPING probe against clamd; return 'available', 'timeout', or 'unavailable'."""
+    scanner = ClamAVScanner(
+        host=host,
+        port=port,
+        timeout_seconds=max(0.05, timeout_seconds),
+    )
+    try:
+        is_up = await asyncio.wait_for(
+            scanner.ping(timeout_seconds=max(0.05, timeout_seconds)),
+            timeout=max(0.05, timeout_seconds),
+        )
+        return "available" if is_up else "unavailable"
+    except TimeoutError:
+        return "timeout"
+    except Exception:
+        return "unavailable"
+
+
 @router.get(
     "/ready",
     summary="Application readiness check",
     description=(
         "Check whether the application can communicate with PostgreSQL, storage, "
-        "and ClamAV (when malware scanning is enabled)."
+        "and ClamAV (when malware scanning is enabled) within a total bounded timeout."
     ),
 )
 async def readiness_check(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> JSONResponse:
-    """Verify application readiness with bounded timeouts and minimal output."""
+    """Verify application readiness within a single shared total deadline."""
     settings = get_settings()
+    deadline = time.monotonic() + READINESS_TIMEOUT_SECONDS
+
+    def _remaining() -> float:
+        return max(0.05, deadline - time.monotonic())
+
     db_status = "disconnected"
     try:
         result = await asyncio.wait_for(
             session.execute(text("SELECT 1")),
-            timeout=READINESS_TIMEOUT_SECONDS,
+            timeout=_remaining(),
         )
-        if result.scalar() == 1:
-            db_status = "connected"
-        else:
-            db_status = "unexpected_result"
+        db_status = "connected" if result.scalar() == 1 else "unexpected_result"
     except TimeoutError:
         logger.error("Readiness check timed out waiting for database query.")
         db_status = "timeout"
@@ -100,17 +122,18 @@ async def readiness_check(
         logger.error("Readiness check failed to connect to database: %s", type(exc).__name__)
         db_status = "disconnected"
 
-    storage_status = await _probe_storage(request)
-
-    scanner_status = "disabled"
-    if settings.MALWARE_SCAN_ENABLED:
-        scanner = ClamAVScanner(
+    async def _run_clam() -> str:
+        if not settings.MALWARE_SCAN_ENABLED:
+            return "disabled"
+        return await _probe_clamav(
             host=settings.CLAMD_HOST,
             port=settings.CLAMD_PORT,
-            timeout_seconds=min(settings.CLAMD_TIMEOUT_SECONDS, READINESS_TIMEOUT_SECONDS),
+            timeout_seconds=_remaining(),
         )
-        is_up = await scanner.ping(timeout_seconds=READINESS_TIMEOUT_SECONDS)
-        scanner_status = "available" if is_up else "unavailable"
+
+    storage_task = _probe_storage(request, timeout_seconds=_remaining())
+    clam_task = _run_clam()
+    storage_status, scanner_status = await asyncio.gather(storage_task, clam_task)
 
     db_ok = db_status == "connected"
     storage_ok = storage_status in ("connected", "uninitialized")

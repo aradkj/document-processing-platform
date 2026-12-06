@@ -82,6 +82,7 @@ async def test_worker_shutdown_while_idle_and_retry_waiting(tmp_path: Path) -> N
         patch("app.workers.lifecycle.create_storage_backend", return_value=mock_storage),
         patch("app.workers.lifecycle.get_session_factory", return_value=MagicMock()),
         patch("app.workers.lifecycle.ProcessingQueueService", return_value=mock_queue),
+        patch("app.workers.lifecycle.upsert_worker_heartbeat", AsyncMock(return_value=True)),
         patch("app.workers.lifecycle.close_engine", mock_close_engine),
     ):
         trigger_task = asyncio.create_task(_trigger())
@@ -247,6 +248,7 @@ async def test_worker_early_signal_and_repeated_sigterm_exits_cleanly(tmp_path: 
         patch("app.workers.lifecycle.create_storage_backend", return_value=mock_storage),
         patch("app.workers.lifecycle.get_session_factory", return_value=MagicMock()),
         patch("app.workers.lifecycle.ProcessingQueueService", return_value=mock_queue),
+        patch("app.workers.lifecycle.upsert_worker_heartbeat", AsyncMock(return_value=True)),
         patch("app.workers.lifecycle.close_engine", mock_close_engine),
     ):
         await run_worker_forever(

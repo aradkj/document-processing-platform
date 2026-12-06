@@ -27,6 +27,7 @@ class WorkerConfig:
     stale_recovery_batch_size: int = 50
     shutdown_drain_timeout_seconds: float = 30.0
     shutdown_cancel_grace_seconds: float = 10.0
+    ai_concurrency_limit: int = 1
 
     def __post_init__(self) -> None:
         if not self.worker_id or not self.worker_id.strip():
@@ -88,6 +89,8 @@ class WorkerConfig:
             or self.shutdown_cancel_grace_seconds < 0
         ):
             raise ValueError("shutdown_cancel_grace_seconds must be finite and non-negative.")
+        if not (1 <= self.ai_concurrency_limit <= 64):
+            raise ValueError("ai_concurrency_limit must be between 1 and 64.")
 
     @classmethod
     def from_settings(
@@ -112,4 +115,5 @@ class WorkerConfig:
             stale_recovery_interval_seconds=cfg.WORKER_STALE_RECOVERY_INTERVAL_SECONDS,
             stale_recovery_batch_size=cfg.WORKER_STALE_RECOVERY_BATCH_SIZE,
             shutdown_drain_timeout_seconds=cfg.WORKER_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+            ai_concurrency_limit=cfg.AI_WORKER_MAX_CONCURRENCY,
         )

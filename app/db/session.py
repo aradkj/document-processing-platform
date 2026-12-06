@@ -30,8 +30,21 @@ def get_engine() -> AsyncEngine:
             pool_size=settings.DB_POOL_SIZE,
             max_overflow=settings.DB_MAX_OVERFLOW,
             pool_timeout=settings.DB_POOL_TIMEOUT,
+            pool_recycle=settings.DB_POOL_RECYCLE_SECONDS,
             pool_pre_ping=True,
             future=True,
+            connect_args={
+                "timeout": settings.DB_CONNECT_TIMEOUT_SECONDS,
+                "command_timeout": settings.DB_COMMAND_TIMEOUT_SECONDS,
+                "server_settings": {
+                    "statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS),
+                    "lock_timeout": str(settings.DB_LOCK_TIMEOUT_MS),
+                    "idle_in_transaction_session_timeout": str(
+                        settings.DB_IDLE_IN_TRANSACTION_TIMEOUT_MS
+                    ),
+                    "application_name": "docplatform",
+                },
+            },
         )
     return _engine
 

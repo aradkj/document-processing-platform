@@ -9,7 +9,7 @@ Phase 3.2 introduces the database foundation for document management in the Docu
 - An explicit user deletion policy (`ON DELETE RESTRICT`) preventing physical file orphaning on external storage.
 - Alembic migration `0010_create_documents_table` tracking schema evolution.
 
-Physical document file contents remain strictly stored outside PostgreSQL within the `StorageBackend` abstraction (Phase 3.1). PostgreSQL stores only metadata, integrity checksums, and ownership links.
+Physical document file contents remain strictly stored outside PostgreSQL within the `StorageBackend` abstraction (Phase 3.1). PostgreSQL stores metadata, integrity checksums, ownership links (`documents`), deterministic search text (`document_search_index`), and Phase 10 AI/OCR derived tables (`ai_executions`, `document_ocr_results`, `document_embeddings`).
 
 ---
 

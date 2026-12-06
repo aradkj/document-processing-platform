@@ -74,6 +74,42 @@ class Settings(BaseSettings):
         ge=1.0,
         description="Database connection acquisition timeout in seconds",
     )
+    DB_POOL_RECYCLE_SECONDS: int = Field(
+        default=1800,
+        ge=60,
+        le=86400,
+        description="Maximum lifetime in seconds of pooled connections before recycling",
+    )
+    DB_CONNECT_TIMEOUT_SECONDS: float = Field(
+        default=10.0,
+        ge=1.0,
+        le=60.0,
+        description="PostgreSQL TCP/handshake connection timeout in seconds",
+    )
+    DB_COMMAND_TIMEOUT_SECONDS: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=300.0,
+        description="Driver-level command timeout in seconds for asyncpg",
+    )
+    DB_STATEMENT_TIMEOUT_MS: int = Field(
+        default=30000,
+        ge=1000,
+        le=300000,
+        description="PostgreSQL server statement_timeout in milliseconds",
+    )
+    DB_LOCK_TIMEOUT_MS: int = Field(
+        default=10000,
+        ge=500,
+        le=120000,
+        description="PostgreSQL server lock_timeout in milliseconds",
+    )
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: int = Field(
+        default=30000,
+        ge=1000,
+        le=300000,
+        description="PostgreSQL idle_in_transaction_session_timeout in milliseconds",
+    )
 
     # JWT & Authentication Configuration
     JWT_SECRET_KEY: str = Field(
@@ -484,6 +520,206 @@ class Settings(BaseSettings):
         description="Emit Strict-Transport-Security header in production HTTPS deployments.",
     )
 
+    # Phase 10 — AI Layer, Document Intelligence, OCR & Semantic Search Configuration
+    AI_ENABLED: bool = Field(
+        default=True,
+        description="Enable AI layer execution, OCR orchestration, and semantic search APIs.",
+    )
+    AI_EXTERNAL_TRANSMISSION_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Explicit privacy gate allowing document data to leave the local host/VPC "
+            "for external cloud AI or OCR HTTP providers."
+        ),
+    )
+    AI_LLM_PROVIDER: str = Field(
+        default="none",
+        description="Configured LLM provider ('none', 'openai_compatible', or 'fake').",
+    )
+    AI_LLM_BASE_URL: str | None = Field(
+        default=None,
+        description="Base URL for OpenAI-compatible HTTP chat/completion provider.",
+    )
+    AI_LLM_API_KEY: str | None = Field(
+        default=None,
+        repr=False,
+        description="API credential for configured LLM provider (never logged or exposed).",
+    )
+    AI_LLM_MODEL: str = Field(
+        default="gpt-4o-mini",
+        description="Model identifier selected for configured LLM provider.",
+    )
+    AI_LLM_MODEL_VERSION: str = Field(
+        default="v1",
+        description="Tracked version label for the configured LLM model.",
+    )
+    AI_EMBEDDING_PROVIDER: str = Field(
+        default="none",
+        description="Configured embedding provider ('none', 'openai_compatible', or 'fake').",
+    )
+    AI_EMBEDDING_BASE_URL: str | None = Field(
+        default=None,
+        description="Base URL for OpenAI-compatible HTTP embeddings provider.",
+    )
+    AI_EMBEDDING_API_KEY: str | None = Field(
+        default=None,
+        repr=False,
+        description="API credential for configured embedding provider (never logged or exposed).",
+    )
+    AI_EMBEDDING_MODEL: str = Field(
+        default="text-embedding-3-small",
+        description="Model identifier for document and query embeddings.",
+    )
+    AI_EMBEDDING_MODEL_VERSION: str = Field(
+        default="v1",
+        description="Tracked version label for embedding model compatibility checks.",
+    )
+    AI_EMBEDDING_DIMENSIONS: int = Field(
+        default=1536,
+        ge=8,
+        le=4096,
+        description="Expected embedding vector dimensionality enforced across DB and queries.",
+    )
+    AI_EMBEDDING_BATCH_SIZE: int = Field(
+        default=16,
+        ge=1,
+        le=128,
+        description="Maximum number of chunks submitted per embedding provider request.",
+    )
+    AI_EMBEDDING_CHUNK_CHARS: int = Field(
+        default=1200,
+        ge=100,
+        le=8000,
+        description="Target character window size when chunking extracted document text.",
+    )
+    AI_EMBEDDING_CHUNK_OVERLAP_CHARS: int = Field(
+        default=150,
+        ge=0,
+        le=1000,
+        description="Character overlap between consecutive embedding chunks.",
+    )
+    AI_EMBEDDING_MAX_CHUNKS_PER_DOC: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+        description="Upper bound on indexed embedding chunks per document execution.",
+    )
+    AI_PROVIDER_TIMEOUT_SECONDS: float = Field(
+        default=30.0,
+        ge=0.5,
+        le=300.0,
+        description="Network timeout in seconds for external AI/OCR HTTP provider calls.",
+    )
+    AI_MAX_CONCURRENT_PROVIDER_REQUESTS: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        description="Maximum concurrent in-flight AI provider requests per process.",
+    )
+    AI_MAX_CONTEXT_CHARS: int = Field(
+        default=32000,
+        ge=500,
+        le=200000,
+        description="Maximum bounded document characters injected into an LLM prompt.",
+    )
+    AI_MAX_OUTPUT_CHARS: int = Field(
+        default=32768,
+        ge=256,
+        le=262144,
+        description="Maximum accepted character length for AI structured/summary responses.",
+    )
+    AI_MAX_RESULT_SIZE_BYTES: int = Field(
+        default=262144,
+        ge=4096,
+        le=1048576,
+        description="Maximum serialized JSONB byte size for persisted ai_executions.result.",
+    )
+    AI_MAX_ATTEMPTS: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum worker queue delivery attempts for durable AI/OCR jobs.",
+    )
+    AI_WORKER_MAX_CONCURRENCY: int = Field(
+        default=1,
+        ge=1,
+        le=64,
+        description="Bounded AI job concurrency inside a Worker so non-AI jobs are never starved.",
+    )
+    AI_REQUIRE_CLEAN_SCAN: bool = Field(
+        default=False,
+        description="Require clean malware scan status before queuing or running AI/OCR tasks.",
+    )
+    AI_USER_DAILY_JOB_LIMIT: int = Field(
+        default=200,
+        ge=1,
+        le=100000,
+        description="Per-user 24-hour quota of submitted AI/OCR executions.",
+    )
+    AI_CLASSIFICATION_CATEGORIES: str = Field(
+        default="invoice,contract,receipt,identity_document,report,letter,general",
+        description="Comma-separated allowlist of configurable classification labels.",
+    )
+    OCR_ENABLED: bool = Field(
+        default=True,
+        description="Enable OCR capability across scanned PDF and image documents.",
+    )
+    OCR_BACKEND: str = Field(
+        default="tesseract",
+        description="Configured OCR backend ('tesseract', 'http', 'fake', or 'none').",
+    )
+    OCR_TESSERACT_BIN: str = Field(
+        default="tesseract",
+        description="Executable name or path for local Tesseract CLI OCR engine.",
+    )
+    OCR_PDFTOPPM_BIN: str = Field(
+        default="pdftoppm",
+        description="Executable name or path for Poppler pdftoppm scanned-PDF page rasterizer.",
+    )
+    OCR_LANGUAGES: str = Field(
+        default="eng",
+        description="OCR language profile string (validated against safe alphanumeric characters).",
+    )
+    OCR_TIMEOUT_SECONDS: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=300.0,
+        description="Maximum bounded wall-clock duration per OCR job execution.",
+    )
+    OCR_MAX_PAGES: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="Maximum page count eligible for OCR processing.",
+    )
+    OCR_MAX_IMAGE_PIXELS: int = Field(
+        default=50000000,
+        ge=10000,
+        le=200000000,
+        description="Maximum image pixels per raster frame allowed for OCR.",
+    )
+    OCR_MAX_TEXT_CHARS: int = Field(
+        default=200000,
+        ge=1024,
+        le=2000000,
+        description="Maximum retained OCR text length per document.",
+    )
+    OCR_SKIP_EMBEDDED_TEXT_MIN_CHARS_PER_PAGE: int = Field(
+        default=40,
+        ge=0,
+        le=10000,
+        description="Minimum average non-whitespace chars/page to skip OCR unless forced.",
+    )
+    OCR_HTTP_ENDPOINT: str | None = Field(
+        default=None,
+        description="Optional HTTP OCR service endpoint when OCR_BACKEND='http'.",
+    )
+    OCR_HTTP_API_KEY: str | None = Field(
+        default=None,
+        repr=False,
+        description="Optional credential for HTTP OCR service (never logged).",
+    )
+
     @model_validator(mode="after")
     def validate_production_configuration(self) -> "Settings":
         """Enforce strict security constraints for production environments."""
@@ -563,6 +799,31 @@ class Settings(BaseSettings):
                     "STORAGE_LOCAL_ROOT cannot be set to a critical system directory: "
                     f"{normalized_root}"
                 )
+            if self.AI_EXTERNAL_TRANSMISSION_ENABLED:
+                if self.AI_LLM_PROVIDER == "openai_compatible":
+                    if not self.AI_LLM_BASE_URL or not self.AI_LLM_BASE_URL.startswith("https://"):
+                        raise ValueError(
+                            "AI_LLM_BASE_URL must use HTTPS in production when external AI "
+                            "transmission is enabled."
+                        )
+                    if not self.AI_LLM_API_KEY:
+                        raise ValueError(
+                            "AI_LLM_API_KEY must be configured in production for "
+                            "openai_compatible LLM provider."
+                        )
+                if self.AI_EMBEDDING_PROVIDER == "openai_compatible":
+                    if not self.AI_EMBEDDING_BASE_URL or not self.AI_EMBEDDING_BASE_URL.startswith(
+                        "https://"
+                    ):
+                        raise ValueError(
+                            "AI_EMBEDDING_BASE_URL must use HTTPS in production when external AI "
+                            "transmission is enabled."
+                        )
+                    if not self.AI_EMBEDDING_API_KEY:
+                        raise ValueError(
+                            "AI_EMBEDDING_API_KEY must be configured in production for "
+                            "openai_compatible embedding provider."
+                        )
         return self
 
     @property

@@ -1,8 +1,8 @@
-# Document Processing Platform — Worker Operations Guide (Phase 5.1 – 5.2)
+# Document Processing Platform — Worker Operations Guide (Phase 5.1 – Phase 10)
 
 ## 1. Architecture Overview
 
-Phase 5.1 introduces a PostgreSQL-native durable job queue (`processing_jobs`, migration `0015_durable_processing_jobs`) paired with dedicated OS worker processes (`python -m app.workers`). Phase 5.2 integrates this queue with the public FastAPI processing API:
+Phase 5.1 introduces a PostgreSQL-native durable job queue (`processing_jobs`, migration `0015_durable_processing_jobs`, extended in migration `0019_phase10_ai_intelligence` for `ai_ocr`, `ai_classify`, `ai_extract`, `ai_summarize`, and `ai_embed`) paired with dedicated OS worker processes (`python -m app.workers`):
 
 - **Process Isolation:** API servers and workers run as completely independent OS processes/containers with zero shared Python objects, event loops, SQLAlchemy engines, or `ThreadPoolExecutor` instances. FastAPI lifespan never initializes or spawns background worker loops.
 - **Async API Dispatch & Polling (`202 Accepted`):** `POST /api/v1/documents/{document_id}/processing` atomically commits a `pending` `DocumentProcessing` execution and `queued` `ProcessingJob` and returns `202 Accepted` with `Location: /api/v1/documents/{document_id}/processing/{execution_id}` and `X-Correlation-ID`. If no worker is currently running, accepted jobs persist durably in PostgreSQL and execute automatically when workers come online. Clients poll the `Location` endpoint until terminal status (`succeeded`, `failed`, or `cancelled`), then retrieve results from `.../result`.
@@ -13,7 +13,7 @@ Phase 5.1 introduces a PostgreSQL-native durable job queue (`processing_jobs`, m
 
 ## 2. Database Migrations
 
-Ensure PostgreSQL schema is upgraded to `0015_durable_processing_jobs` before starting API or worker processes:
+Ensure PostgreSQL schema is upgraded to `0019_phase10_ai_intelligence` before starting API or worker processes:
 
 ```bash
 # Upgrade database to latest revision
@@ -21,7 +21,7 @@ alembic upgrade head
 
 # Verify revision
 alembic current
-# Expected output: 0015_durable_processing_jobs (head)
+# Expected output: 0019_phase10_ai_intelligence (head)
 ```
 
 ---
@@ -66,6 +66,7 @@ Notice `docker-compose.yml` runs `worker` with `user: "1000:1000"`, `cap_drop: [
 | Variable | Default | Range | Description |
 | :--- | :--- | :--- | :--- |
 | `WORKER_CONCURRENCY` | `2` | `1..64` | Maximum concurrent jobs claimed/executed per worker process |
+| `AI_WORKER_MAX_CONCURRENCY` | `1` | `1..16` | Maximum concurrent AI/OCR jobs claimed per worker (`ProcessingWorkerRunner` caps AI poll slots strictly and fills remaining capacity with `document_processing` jobs) |
 | `WORKER_POLL_INTERVAL_SECONDS` | `1.0` | `0.05..60.0` | Sleep duration between empty polls |
 | `WORKER_MAX_JOBS_PER_POLL` | `2` | `1..64` | Upper bound claimed per poll transaction (always clamped to free slots) |
 | `WORKER_LEASE_DURATION_SECONDS` | `90.0` | `5.0..3600.0` | Finite lease duration before a claim becomes eligible for recovery |

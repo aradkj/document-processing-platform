@@ -15,6 +15,7 @@ from app.db.session import close_engine, get_session_factory
 from app.processing.exceptions import OrchestrationShutdownError, _sanitize_message
 from app.processing.processors._runtime import scavenge_stale_temp_files
 from app.processing.runtime import ProcessingRuntime
+from app.services.ai_orchestrator import AIOrchestrator
 from app.services.processing_orchestrator import ProcessingOrchestrator
 from app.services.processing_queue import ProcessingQueueService
 from app.services.worker_heartbeat import upsert_worker_heartbeat
@@ -110,10 +111,16 @@ async def run_worker_forever(
         storage=storage,
         runtime=processing_runtime,
     )
+    ai_orchestrator = AIOrchestrator(
+        session_factory=session_factory,
+        storage=storage,
+        settings=cfg,
+    )
     runner = ProcessingWorkerRunner(
         config=w_cfg,
         queue_service=queue_service,
         orchestrator=orchestrator,
+        ai_orchestrator=ai_orchestrator,
     )
     if early_stop_requested or (stop_event is not None and stop_event.is_set()):
         runner.request_shutdown()
@@ -126,8 +133,14 @@ async def run_worker_forever(
 
         stop_watcher_task = asyncio.create_task(_watch_external_stop())
 
+    last_seen_activity_seq = 0
+
     async def _worker_heartbeat_loop() -> None:
+        nonlocal last_seen_activity_seq
+        stop_ev = runner._get_stop_event() if runner is not None else None
         while not early_stop_requested:
+            current_seq = runner.activity_seq if runner is not None else 0
+            has_new_activity = current_seq != last_seen_activity_seq
             with contextlib.suppress(Exception):
                 await upsert_worker_heartbeat(
                     session_factory,
@@ -135,8 +148,21 @@ async def run_worker_forever(
                     status=WorkerHeartbeatStatus.RUNNING,
                     concurrency=w_cfg.concurrency,
                     active_jobs=runner.active_job_count if runner is not None else 0,
+                    record_activity=has_new_activity,
+                    timeout_seconds=2.0,
                 )
-            with contextlib.suppress(TimeoutError):
+                if has_new_activity:
+                    last_seen_activity_seq = current_seq
+            if stop_ev is not None:
+                try:
+                    await asyncio.wait_for(
+                        stop_ev.wait(),
+                        timeout=min(w_cfg.heartbeat_interval_seconds, 10.0),
+                    )
+                    return
+                except TimeoutError:
+                    continue
+            else:
                 await asyncio.sleep(min(w_cfg.heartbeat_interval_seconds, 10.0))
 
     with contextlib.suppress(Exception):
@@ -146,6 +172,7 @@ async def run_worker_forever(
             status=WorkerHeartbeatStatus.STARTING,
             concurrency=w_cfg.concurrency,
             active_jobs=0,
+            timeout_seconds=2.0,
         )
     heartbeat_task = asyncio.create_task(_worker_heartbeat_loop())
 
@@ -156,6 +183,7 @@ async def run_worker_forever(
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
+        final_seq = runner.activity_seq if runner is not None else 0
         with contextlib.suppress(Exception):
             await upsert_worker_heartbeat(
                 session_factory,
@@ -163,6 +191,8 @@ async def run_worker_forever(
                 status=WorkerHeartbeatStatus.STOPPING,
                 concurrency=w_cfg.concurrency,
                 active_jobs=runner.active_job_count if runner is not None else 0,
+                record_activity=(final_seq != last_seen_activity_seq),
+                timeout_seconds=2.0,
             )
         if stop_watcher_task is not None and not stop_watcher_task.done():
             stop_watcher_task.cancel()
@@ -218,6 +248,8 @@ async def run_worker_forever(
                         status=WorkerHeartbeatStatus.STOPPED,
                         concurrency=w_cfg.concurrency,
                         active_jobs=0,
+                        record_activity=(runner.activity_seq != last_seen_activity_seq),
+                        timeout_seconds=2.0,
                     )
                 await close_engine()
             except Exception as exc:

@@ -4,9 +4,12 @@ A modern, high-performance, and secure asynchronous backend for the Document Pro
 
 ## Current Phase
 
-**Phase 6.1 Hardening + Phase 7 — Security & Sharing (Verified)**
+**Phase 10 — AI Layer, Document Intelligence & Semantic Search (Implemented)**
 
-The platform provides a comprehensive architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1–3.5), Processing Engine & Lifecycle (Phase 4.1–4.8), Durable Job Queue & Worker Runtime (Phase 5.1), Asynchronous Processing API Dispatch (Phase 5.2), Advanced Document Search & Organization (Phase 6 + 6.1 Hardening), and Security & Sharing (Phase 7):
+The platform provides a comprehensive production-oriented architecture across Authentication (Phase 2), Storage Abstraction (Phase 3.1–3.5), Processing Engine & Lifecycle (Phase 4.1–4.8), Durable Job Queue & Worker Runtime (Phase 5.1–5.2), Search & Organization (Phase 6–6.1), Security & Sharing (Phase 7–7.2.1), Admin & Observability (Phase 8–8.1), Production Hardening & DR (Phase 9), and AI / OCR / Semantic Search (Phase 10):
+- **Phase 10 AI Layer, OCR & Semantic Search:** Provider-independent `LLMProvider`, `EmbeddingProvider`, and `OcrProvider` abstractions (`app/ai/`), lock-free 3-phase `AIOrchestrator` (`app/services/ai_orchestrator.py`), OCR (`TesseractOcrProvider` / `HttpOcrProvider` / embedded PDF text check via `pypdf`) storing isolated `document_ocr_results`, schema-validated document classification/extraction/summarization (`ai_executions`), native PostgreSQL 16 vector embeddings (`document_embeddings`, `DOUBLE PRECISION[]`), SQL-enforced owner-isolated semantic + hybrid search (`POST /api/v1/ai/semantic-search`), unified `processing_jobs` non-starvation scheduling (`CASE WHEN job_type = 'document_processing' THEN 0 ELSE 1 END`), prompt injection framing, output XSS scrubbing, AI API key log redaction, and admin AI observability (`/api/v1/admin/ai/*`).
+- **Phase 9 Production Hardening & Disaster Recovery:** Multi-stage hardened container deployment (`docker-compose.prod.yml`), read-only non-root containers (`UID 1000`), PostgreSQL `statement_timeout`/`lock_timeout`/`idle_in_transaction_session_timeout`, credential-safe backup/restore (`app/ops/backup_restore.py`), Nginx TLS/redaction proxy config (`deploy/nginx/docplatform.conf`), and operational runbooks.
+- **Phase 8–8.1 Admin & Observability:** Database-backed `admin` RBAC (`require_admin`), advisory-locked admin user suspension (`auth_version` invalidation), persistent worker heartbeats (`worker_heartbeats`), queue/job inspection, audit log querying, `/health` + `/ready` probes, low-cardinality Prometheus metrics (`/api/v1/admin/metrics`), and `X-Correlation-ID` propagation.
 - **Phase 6.1 Hardening:** Per-user `pg_advisory_xact_lock` canonical lock ordering (`Advisory Lock -> Folder -> Document`) for deadlock-free folder hierarchy operations, PostgreSQL-authoritative `execution_seq` (`seq_document_processings_execution_seq`) for deterministic search-index freshness immune to host clock skew, and verified GIN index (`ix_document_search_index_search_vector`) query plans.
 - **Secure Document Sharing (Phase 7):** Owner-scoped share grants (`POST/GET/DELETE /api/v1/documents/{id}/shares`) storing only SHA-256 verifiers of 256-bit CSPRNG tokens (`secrets.token_urlsafe(32)`), explicit `'read'`/`'download'` permissions, PostgreSQL `clock_timestamp()` expiration & revocation, bounded `max_access_count`, and uniform `404` public endpoints (`GET /api/v1/shares/{token}`, `GET /api/v1/shares/{token}/download`) streaming via `StorageBackend`.
 - **Malware Scanning & Quarantine:** Vendor-neutral `MalwareScanner` abstraction with ClamAV `zINSTREAM` TCP integration (`POST /api/v1/documents/{id}/scan`), fail-closed `failed` state on scanner unavailability/timeouts, and quarantine enforcement blocking both owner downloads (`403`) and public shares (`404`).
@@ -30,7 +33,7 @@ The platform provides a comprehensive architecture across Authentication (Phase 
 - **Authenticated Document Listing (Phase 3.4):** SQL-level owner isolation, deterministic pagination, multi-column sorting, and sanitized substring search (`ILIKE`).
 - **Secure Document Upload (Phase 3.3):** Bounded streaming upload with magic-byte validation, atomic compensation, and SHA-256 integrity verification.
 
-*Note: Document processing dispatch is asynchronous (`202 Accepted` queued in PostgreSQL) and executed by dedicated `python -m app.workers` processes. OCR and AI extraction pipelines belong to Phase 10.*
+*Note: Document processing, OCR, and AI intelligence dispatch is asynchronous (`202 Accepted` queued in PostgreSQL via `processing_jobs`) and executed by dedicated `python -m app.workers` processes. See `docs/ai-architecture.md` and `docs/ai-provider-configuration.md` for Phase 10 AI & OCR setup.*
 
 ---
 
@@ -299,7 +302,7 @@ alembic upgrade head
 
 # Verify current revision
 alembic current
-# Expected output: 0015_durable_processing_jobs (head)
+# Expected output: 0019_phase10_ai_intelligence (head)
 ```
 
 ### 5. Start the Application & Workers
@@ -462,7 +465,7 @@ The platform incorporates a decoupled, production-grade file storage architectur
 
 ### Deferred Risks & Limitations
 - **Rate Limiting:** Distributed rate limiting (e.g. Redis-backed token bucket) is deferred. The application currently relies on upstream reverse proxies (NGINX, Cloudflare, AWS WAF) for volumetric DDoS and brute-force throttling on `/login`, `/register`, and `/password-reset/request`.
-- **Background Worker Queue:** Transaction commits occur before SMTP dispatch, with async non-blocking I/O via `asyncio.to_thread`. A dedicated distributed message queue (e.g. Celery / ARQ / RabbitMQ) is deferred to Phase 5 (Background Workers & Distributed Tasks), and AI/OCR pipelines to Phase 10.
+- **Background Worker Queue:** Durable PostgreSQL job queue (`processing_jobs`) executed by isolated `python -m app.workers` processes for both deterministic parsing and Phase 10 AI/OCR pipelines.
 
 ---
 
@@ -479,4 +482,14 @@ Phase 4 establishes the decoupled, secure document processing and extraction pip
 - **Phase 4.8 — Final Verification & Phase 5 Readiness Certification (Completed)**: Independent full-system Phase 4 audit adding DSN/Bearer/JWT & `\x00` scrubbing to `_sanitize_message`, raw-string backslash-proof temp-dir/leak validation, `_persist_failure_safe` explicit rollback, double-cancel slot safety, `pdf_version` field truncation, deterministic fault-injection/concurrency tests, documentation alignment, and Phase 5 architectural readiness certification.
 - **Phase 5.1 — Durable Job Queue & Worker Runtime Foundation (Completed)**: PostgreSQL-native `ProcessingJob` table (`0015_durable_processing_jobs`), `SKIP LOCKED` concurrent claims, monotonic fencing tokens, background heartbeats, exponential backoff + dead-lettering, stale-lease crash recovery, `python -m app.workers` non-root worker runtime, and Phase 4 carry-forward runtime/cleanup fixes.
 - **Phase 5.2 — Asynchronous Processing API Dispatch (Completed)**: Non-blocking `202 Accepted` durable queue submission on `POST /api/v1/documents/{document_id}/processing` with `Location` polling header, independent worker execution, PostgreSQL authoritative `clock_timestamp()` lease/retry scheduling semantics, and API-to-worker E2E verification.
-- **Phase 10 — AI & OCR Pipelines (Planned)**: Optical character recognition (OCR), document intelligence, and semantic enrichment.
+- **Phase 10 — AI Layer, OCR & Semantic Search (Completed)**: Provider-independent `LLMProvider`/`EmbeddingProvider`/`OcrProvider`, isolated `ai_executions`, `document_ocr_results`, and PostgreSQL `DOUBLE PRECISION[]` `document_embeddings`, schema-validated document intelligence, owner-isolated semantic/hybrid search, and non-starvation unified worker scheduling (`0019_phase10_ai_intelligence`).
+
+## Phase 10 AI & Operations Documentation
+- [docs/ai-architecture.md](file:///c:/docker/OCR/docs/ai-architecture.md)
+- [docs/ai-provider-configuration.md](file:///c:/docker/OCR/docs/ai-provider-configuration.md)
+- [docs/document-intelligence.md](file:///c:/docker/OCR/docs/document-intelligence.md)
+- [docs/ocr-operations.md](file:///c:/docker/OCR/docs/ocr-operations.md)
+- [docs/semantic-search.md](file:///c:/docker/OCR/docs/semantic-search.md)
+- [docs/ai-security-and-privacy.md](file:///c:/docker/OCR/docs/ai-security-and-privacy.md)
+- [docs/ai-capacity-and-cost-controls.md](file:///c:/docker/OCR/docs/ai-capacity-and-cost-controls.md)
+- [docs/ai-troubleshooting.md](file:///c:/docker/OCR/docs/ai-troubleshooting.md)

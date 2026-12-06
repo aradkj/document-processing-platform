@@ -117,7 +117,7 @@ async def test_alembic_single_head_and_history() -> None:
     script = ScriptDirectory.from_config(alembic_cfg)
     heads = script.get_heads()
     assert len(heads) == 1
-    assert heads[0] == "0018_phase8_admin_observability"
+    assert heads[0] == "0019_phase10_ai_intelligence"
 
 
 @pytest.mark.asyncio

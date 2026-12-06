@@ -39,6 +39,10 @@ SENSITIVE_KEYS = {
     "private_key",
     "jwt",
     "auth",
+    "x-api-key",
+    "ai_llm_api_key",
+    "ai_embedding_api_key",
+    "ocr_http_api_key",
 }
 
 
@@ -65,7 +69,9 @@ def sanitize_text(text: str) -> str:
         sanitized,
         flags=re.IGNORECASE,
     )
-    # 5. Redact public share bearer tokens embedded in URL paths
+    # 5. Mask common provider API key prefixes (sk-..., rk-..., pk-...)
+    sanitized = re.sub(r"\bsk-[A-Za-z0-9\-_]{12,}", "sk-***", sanitized)
+    # 6. Redact public share bearer tokens embedded in URL paths
     return redact_share_tokens(sanitized)
 
 

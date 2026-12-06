@@ -13,12 +13,14 @@ from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.providers.registry import AIProviderRegistry
 from app.core.config import Settings, get_settings
 from app.core.logging import sanitize_data, sanitize_text
+from app.db.models.ai_execution import AIExecution
 from app.db.models.audit_event import AuditEvent, AuditOutcome
 from app.db.models.document import Document, DocumentScanStatus
 from app.db.models.document_processing import DocumentProcessing
-from app.db.models.processing_job import ProcessingJob, ProcessingJobStatus
+from app.db.models.processing_job import AI_PROCESSING_JOB_TYPES, ProcessingJob, ProcessingJobStatus
 from app.db.models.role import Role
 from app.db.models.user import User
 from app.db.models.user_role import UserRole
@@ -40,6 +42,11 @@ from app.schemas.admin import (
     AdminWorkersResponse,
     AdminWorkerSummary,
     QueueOverviewResponse,
+)
+from app.schemas.ai import (
+    AdminAIExecutionSummary,
+    AdminAIMetricsResponse,
+    AICapabilitiesResponse,
 )
 from app.services.audit import record_audit_event
 from app.services.document import escape_like_wildcards
@@ -68,12 +75,28 @@ class AdminValidationError(AdminError):
     """Raised when administrative query parameters are invalid."""
 
 
+class AdminServiceUnavailableError(AdminError):
+    """Raised when a required backing store is unavailable for metrics/diagnostics."""
+
+
+_ADMIN_MEMBERSHIP_LOCK_KEY = 7801001
+
+
 async def grant_admin_role(
     session: AsyncSession,
     *,
     user_id: uuid.UUID,
 ) -> None:
     """Secure deployment/test helper granting the server-side 'admin' role to a user."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:k)"),
+        {"k": _ADMIN_MEMBERSHIP_LOCK_KEY},
+    )
+
+    user_res = await session.execute(select(User.id).where(User.id == user_id).with_for_update())
+    if user_res.scalar_one_or_none() is None:
+        raise AdminNotFoundError("User not found.")
+
     role_res = await session.execute(select(Role).where(Role.name == "admin"))
     role = role_res.scalar_one_or_none()
     if role is None:
@@ -220,6 +243,16 @@ async def update_admin_user_status(
     if not is_active and admin_user_id == target_user_id:
         raise AdminConflictError("Administrators cannot suspend their own account.")
 
+    # Check if target holds admin role first so non-admin user operations never serialize
+    # on the admin membership lock; acquire pg_advisory_xact_lock BEFORE User FOR UPDATE
+    # so concurrent deactivations across distinct admins cannot deadlock on FK checks.
+    pre_admin_ids = await _get_admin_user_ids(session, [target_user_id])
+    if pre_admin_ids:
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(:k)"),
+            {"k": _ADMIN_MEMBERSHIP_LOCK_KEY},
+        )
+
     res = await session.execute(select(User).where(User.id == target_user_id).with_for_update())
     target = res.scalar_one_or_none()
     if target is None:
@@ -229,6 +262,12 @@ async def update_admin_user_status(
     target_is_admin = target.id in admin_ids
 
     if not is_active and target_is_admin and target.is_active:
+        if not pre_admin_ids:
+            # Target was promoted to admin concurrently before lock; upgrade cleanly
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:k)"),
+                {"k": _ADMIN_MEMBERSHIP_LOCK_KEY},
+            )
         active_admins_res = await session.execute(
             select(func.count(func.distinct(User.id)))
             .select_from(User)
@@ -399,7 +438,9 @@ async def get_queue_overview(session: AsyncSession) -> QueueOverviewResponse:
 def _to_job_summary(job: ProcessingJob) -> AdminJobSummary:
     return AdminJobSummary(
         id=job.id,
+        job_type=job.job_type,
         execution_id=job.execution_id,
+        ai_execution_id=job.ai_execution_id,
         document_id=job.document_id,
         status=job.status,
         attempt_count=job.attempt_count,
@@ -468,20 +509,36 @@ async def list_admin_jobs(
 async def get_admin_job(session: AsyncSession, *, job_id: uuid.UUID) -> AdminJobDetail:
     """Retrieve sanitized administrative job detail joined with its execution metadata."""
     res = await session.execute(
-        select(ProcessingJob, DocumentProcessing)
-        .join(DocumentProcessing, DocumentProcessing.id == ProcessingJob.execution_id)
+        select(ProcessingJob, DocumentProcessing, AIExecution)
+        .outerjoin(DocumentProcessing, DocumentProcessing.id == ProcessingJob.execution_id)
+        .outerjoin(AIExecution, AIExecution.id == ProcessingJob.ai_execution_id)
         .where(ProcessingJob.id == job_id)
     )
-    pair = res.one_or_none()
-    if pair is None:
+    triple = res.one_or_none()
+    if triple is None:
         raise AdminNotFoundError("Processing job not found.")
-    job, execution = pair
+    job, execution, ai_execution = triple
     base = _to_job_summary(job)
+    exec_status = (
+        execution.status
+        if execution is not None
+        else (ai_execution.status if ai_execution is not None else None)
+    )
+    proc_name = (
+        execution.processor_name
+        if execution is not None
+        else (ai_execution.provider_name if ai_execution is not None else None)
+    )
+    proc_ver = (
+        execution.processor_version
+        if execution is not None
+        else (ai_execution.model_name if ai_execution is not None else None)
+    )
     return AdminJobDetail(
         **base.model_dump(),
-        execution_status=execution.status,
-        processor_name=execution.processor_name,
-        processor_version=execution.processor_version,
+        execution_status=exec_status,
+        processor_name=proc_name,
+        processor_version=proc_ver,
         admin_note=_sanitize_message(job.admin_note) if job.admin_note else None,
     )
 
@@ -527,7 +584,9 @@ async def get_admin_job_events(
     ]
     return AdminJobEventsResponse(
         job_id=job.id,
+        job_type=job.job_type,
         execution_id=job.execution_id,
+        ai_execution_id=job.ai_execution_id,
         document_id=job.document_id,
         correlation_id=job.correlation_id,
         events=events,
@@ -645,6 +704,9 @@ async def list_admin_audit_events(
     offset: int = 0,
 ) -> tuple[list[AdminAuditEventItem], int]:
     """Query immutable audit events across the platform with strict bounds and sanitization."""
+    if created_from is not None and created_to is not None and created_from > created_to:
+        raise AdminValidationError("created_from must be less than or equal to created_to.")
+
     filters: list[Any] = []
     if event_type is not None:
         filters.append(AuditEvent.event_type == event_type)
@@ -846,9 +908,39 @@ async def get_admin_system_health(
     db_diag = await _collect_db_diagnostics(session)
     storage_diag = await _collect_storage_diagnostics(storage)
 
-    scan_counts, quarantined_count, recent_errors = await _collect_scan_aggregates(session)
-    queue_overview = await get_queue_overview(session)
-    workers = await list_admin_workers(session)
+    if db_diag.connected:
+        scan_counts, quarantined_count, recent_errors = await _collect_scan_aggregates(session)
+        queue_overview = await get_queue_overview(session)
+        workers = await list_admin_workers(session)
+    else:
+        scan_counts = {
+            DocumentScanStatus.PENDING.value: 0,
+            DocumentScanStatus.CLEAN.value: 0,
+            DocumentScanStatus.INFECTED.value: 0,
+            DocumentScanStatus.FAILED.value: 0,
+        }
+        quarantined_count = 0
+        recent_errors = 0
+        queue_overview = QueueOverviewResponse(
+            queued=0,
+            claimed=0,
+            retry_scheduled=0,
+            completed=0,
+            dead=0,
+            expired_leases=0,
+            awaiting_recovery=0,
+            oldest_queued_age_seconds=None,
+            completed_last_hour=0,
+            dead_last_hour=0,
+            avg_execution_seconds_last_hour=None,
+        )
+        workers = AdminWorkersResponse(
+            stale_threshold_seconds=WORKER_STALE_THRESHOLD_SECONDS,
+            active_count=0,
+            stale_count=0,
+            stopped_count=0,
+            items=[],
+        )
 
     if not cfg.MALWARE_SCAN_ENABLED:
         clam_diag = AdminClamAVDiagnostics(
@@ -898,9 +990,18 @@ async def get_admin_metrics(session: AsyncSession) -> AdminMetricsResponse:
     """Collect low-cardinality HTTP + PostgreSQL operational metrics."""
     http_snap = get_metrics_registry().snapshot()
     db_diag = await _collect_db_diagnostics(session)
-    queue_overview = await get_queue_overview(session)
-    workers = await list_admin_workers(session)
-    scan_counts, quarantined_count, _ = await _collect_scan_aggregates(session)
+    if not db_diag.connected:
+        raise AdminServiceUnavailableError(
+            "Database unavailable; refusing to report partial/zero queue metrics."
+        )
+    try:
+        queue_overview = await get_queue_overview(session)
+        workers = await list_admin_workers(session)
+        scan_counts, quarantined_count, _ = await _collect_scan_aggregates(session)
+    except Exception as exc:
+        raise AdminServiceUnavailableError(
+            "Database query failed during metric collection."
+        ) from exc
 
     return AdminMetricsResponse(
         http_total_requests=http_snap.total_requests,
@@ -970,3 +1071,115 @@ def format_prometheus_metrics(metrics: AdminMetricsResponse) -> str:
     if metrics.database_latency_ms is not None:
         lines.append(f"docplatform_database_latency_ms {metrics.database_latency_ms}")
     return "\n".join(lines) + "\n"
+
+
+async def get_admin_ai_metrics(
+    session: AsyncSession,
+    *,
+    registry: AIProviderRegistry,
+) -> AdminAIMetricsResponse:
+    """Collect low-cardinality AI metrics, DB AI queue depth, and non-secret capabilities."""
+    ai_snap = get_metrics_registry().ai_snapshot()
+    caps = registry.capability_summary()
+    ai_row = (
+        await session.execute(
+            select(
+                func.count(case((ProcessingJob.status == "queued", 1))).label("queued"),
+                func.count(case((ProcessingJob.status == "claimed", 1))).label("claimed"),
+                func.count(case((ProcessingJob.status == "retry_scheduled", 1))).label(
+                    "retry_scheduled"
+                ),
+                func.count(case((ProcessingJob.status == "dead", 1))).label("dead"),
+            ).where(ProcessingJob.job_type.in_(AI_PROCESSING_JOB_TYPES))
+        )
+    ).one()
+
+    return AdminAIMetricsResponse(
+        jobs_submitted=ai_snap.jobs_submitted,
+        jobs_completed=ai_snap.jobs_completed,
+        jobs_failed=ai_snap.jobs_failed,
+        jobs_retried=ai_snap.jobs_retried,
+        ocr_completed=ai_snap.ocr_completed,
+        provider_timeouts=ai_snap.provider_timeouts,
+        provider_errors=ai_snap.provider_errors,
+        provider_requests_total=ai_snap.provider_requests_total,
+        provider_latency_sum_ms=ai_snap.provider_latency_sum_ms,
+        embeddings_generated=ai_snap.embeddings_generated,
+        total_tokens_reported=ai_snap.total_tokens_reported,
+        ai_queue_queued=int(ai_row.queued),
+        ai_queue_claimed=int(ai_row.claimed),
+        ai_queue_retry_scheduled=int(ai_row.retry_scheduled),
+        ai_queue_dead=int(ai_row.dead),
+        capabilities=AICapabilitiesResponse(
+            llm_configured=caps.llm_configured,
+            llm_provider=caps.llm_provider,
+            llm_model=caps.llm_model,
+            embedding_configured=caps.embedding_configured,
+            embedding_provider=caps.embedding_provider,
+            embedding_model=caps.embedding_model,
+            embedding_dimensions=caps.embedding_dimensions,
+            ocr_configured=caps.ocr_configured,
+            ocr_provider=caps.ocr_provider,
+            ocr_available=caps.ocr_available,
+            external_transmission_enabled=caps.external_transmission_enabled,
+        ),
+    )
+
+
+async def list_admin_ai_executions(
+    session: AsyncSession,
+    *,
+    task_type: str | None = None,
+    exec_status: str | None = None,
+    document_id: uuid.UUID | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> tuple[list[AdminAIExecutionSummary], int]:
+    """List AI/OCR execution metadata without leaking document text or AI outputs."""
+    filters: list[Any] = []
+    if task_type is not None:
+        filters.append(AIExecution.task_type == task_type)
+    if exec_status is not None:
+        filters.append(AIExecution.status == exec_status)
+    if document_id is not None:
+        filters.append(AIExecution.document_id == document_id)
+
+    total = int(
+        (
+            await session.execute(select(func.count()).select_from(AIExecution).where(*filters))
+        ).scalar_one()
+    )
+    rows = (
+        (
+            await session.execute(
+                select(AIExecution)
+                .where(*filters)
+                .order_by(AIExecution.created_at.desc(), AIExecution.id.desc())
+                .limit(max(1, min(limit, 100)))
+                .offset(max(0, offset))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        AdminAIExecutionSummary(
+            id=r.id,
+            document_id=r.document_id,
+            user_id=r.user_id,
+            task_type=r.task_type,
+            status=r.status,
+            provider_name=r.provider_name,
+            model_name=r.model_name,
+            model_version=r.model_version,
+            input_tokens=r.input_tokens,
+            output_tokens=r.output_tokens,
+            total_tokens=r.total_tokens,
+            latency_ms=r.latency_ms,
+            error_code=r.error_code,
+            correlation_id=r.correlation_id,
+            created_at=r.created_at,
+            finished_at=r.finished_at,
+        )
+        for r in rows
+    ], total

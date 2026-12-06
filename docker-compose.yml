@@ -26,6 +26,12 @@ services:
       dockerfile: Dockerfile
     container_name: docplatform_api
     restart: unless-stopped
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
     depends_on:
       postgres:
         condition: service_healthy
@@ -64,6 +70,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    stop_grace_period: 45s
     depends_on:
       postgres:
         condition: service_healthy

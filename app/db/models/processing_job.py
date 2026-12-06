@@ -25,8 +25,31 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.db.models.ai_execution import AIExecution
     from app.db.models.document import Document
     from app.db.models.document_processing import DocumentProcessing
+
+
+class ProcessingJobType(StrEnum):
+    """Queue job taxonomy sharing the durable PostgreSQL job queue."""
+
+    DOCUMENT_PROCESSING = "document_processing"
+    AI_OCR = "ai_ocr"
+    AI_CLASSIFY = "ai_classify"
+    AI_EXTRACT = "ai_extract"
+    AI_SUMMARIZE = "ai_summarize"
+    AI_EMBED = "ai_embed"
+
+
+AI_PROCESSING_JOB_TYPES: frozenset[str] = frozenset(
+    {
+        ProcessingJobType.AI_OCR.value,
+        ProcessingJobType.AI_CLASSIFY.value,
+        ProcessingJobType.AI_EXTRACT.value,
+        ProcessingJobType.AI_SUMMARIZE.value,
+        ProcessingJobType.AI_EMBED.value,
+    }
+)
 
 
 class ProcessingJobStatus(StrEnum):
@@ -116,8 +139,29 @@ class ProcessingJob(Base):
             ")",
             name="state_fields",
         ),
+        CheckConstraint(
+            "job_type IN ('document_processing', 'ai_ocr', 'ai_classify', "
+            "'ai_extract', 'ai_summarize', 'ai_embed')",
+            name="job_type",
+        ),
+        CheckConstraint(
+            "("
+            "(job_type = 'document_processing' AND execution_id IS NOT NULL "
+            "AND ai_execution_id IS NULL) OR "
+            "(job_type <> 'document_processing' AND execution_id IS NULL "
+            "AND ai_execution_id IS NOT NULL)"
+            ")",
+            name="target_execution",
+        ),
         Index(
             "ix_processing_jobs_claimable",
+            "available_at",
+            "created_at",
+            postgresql_where=text("status IN ('queued', 'retry_scheduled')"),
+        ),
+        Index(
+            "ix_processing_jobs_claimable_type",
+            "job_type",
             "available_at",
             "created_at",
             postgresql_where=text("status IN ('queued', 'retry_scheduled')"),
@@ -132,9 +176,20 @@ class ProcessingJob(Base):
             "execution_id",
             unique=True,
             postgresql_where=text(
-                "status IN ('queued', 'retry_scheduled', 'claimed', 'completed')"
+                "execution_id IS NOT NULL "
+                "AND status IN ('queued', 'retry_scheduled', 'claimed', 'completed')"
             ),
         ),
+        Index(
+            "uq_processing_jobs_active_or_completed_ai_execution",
+            "ai_execution_id",
+            unique=True,
+            postgresql_where=text(
+                "ai_execution_id IS NOT NULL "
+                "AND status IN ('queued', 'retry_scheduled', 'claimed', 'completed')"
+            ),
+        ),
+        Index("ix_processing_jobs_ai_execution_id", "ai_execution_id"),
         Index("ix_processing_jobs_document_id_status", "document_id", "status"),
         Index("ix_processing_jobs_correlation_id", "correlation_id"),
     )
@@ -144,10 +199,23 @@ class ProcessingJob(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    execution_id: Mapped[uuid.UUID] = mapped_column(
+    execution_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("document_processings.id", ondelete="CASCADE"),
+        nullable=True,
+        default=None,
+    )
+    ai_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("ai_executions.id", ondelete="CASCADE"),
+        nullable=True,
+        default=None,
+    )
+    job_type: Mapped[str] = mapped_column(
+        String(32),
         nullable=False,
+        default=ProcessingJobType.DOCUMENT_PROCESSING.value,
+        server_default=ProcessingJobType.DOCUMENT_PROCESSING.value,
     )
     document_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -245,8 +313,12 @@ class ProcessingJob(Base):
         nullable=False,
     )
 
-    execution: Mapped[DocumentProcessing] = relationship(
+    execution: Mapped[DocumentProcessing | None] = relationship(
         "DocumentProcessing",
+        lazy="raise",
+    )
+    ai_execution: Mapped[AIExecution | None] = relationship(
+        "AIExecution",
         lazy="raise",
     )
     document: Mapped[Document] = relationship(
@@ -258,7 +330,9 @@ class ProcessingJob(Base):
         self,
         *,
         id: uuid.UUID | None = None,
-        execution_id: uuid.UUID,
+        execution_id: uuid.UUID | None = None,
+        ai_execution_id: uuid.UUID | None = None,
+        job_type: str = ProcessingJobType.DOCUMENT_PROCESSING.value,
         document_id: uuid.UUID,
         status: str = ProcessingJobStatus.QUEUED.value,
         attempt_count: int = 0,
@@ -284,6 +358,8 @@ class ProcessingJob(Base):
         super().__init__(**kwargs)
         self.id = id if id is not None else uuid.uuid4()
         self.execution_id = execution_id
+        self.ai_execution_id = ai_execution_id
+        self.job_type = job_type
         self.document_id = document_id
         self.status = status
         self.attempt_count = attempt_count

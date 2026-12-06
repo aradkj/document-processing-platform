@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
+from app.ai.providers.registry import build_ai_provider_registry
 from app.api.health import router as health_router
 from app.api.v1 import api_v1_router
 from app.core.config import get_settings
@@ -52,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     processing_runtime = ProcessingRuntime.from_settings(settings)
     app.state.processing_runtime = processing_runtime
+    app.state.ai_registry = build_ai_provider_registry(settings)
     logger.info(
         "Processing runtime initialized (max_active=%d, max_queued=%d, max_orchestrations=%d)",
         processing_runtime.limiter.max_active,
@@ -134,6 +136,19 @@ OPENAPI_TAGS = [
             "Asynchronous durable document processing dispatch (202 Accepted via PostgreSQL "
             "job queue), execution lifecycle polling, and validated metadata/text result retrieval "
             "(Phase 5.2). Enforces document ownership, isolation, and anti-IDOR protection."
+        ),
+    },
+    {
+        "name": "AI & Document Intelligence",
+        "description": (
+            "Provider-independent asynchronous OCR, classification, structured extraction, "
+            "summarization, and embedding indexing queued over the PostgreSQL job queue."
+        ),
+    },
+    {
+        "name": "AI & Semantic Search",
+        "description": (
+            "AI capability discovery and SQL-enforced owner-scoped semantic & hybrid retrieval."
         ),
     },
     {

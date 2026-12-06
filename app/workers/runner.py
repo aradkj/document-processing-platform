@@ -9,9 +9,14 @@ import time
 from datetime import UTC, timedelta
 from typing import Any
 
+from app.ai.exceptions import AIProviderTimeoutError
 from app.core.correlation import reset_correlation_id, set_correlation_id
+from app.db.models.ai_execution import AIExecution
 from app.db.models.document_processing import DocumentProcessing
+from app.db.models.processing_job import AI_PROCESSING_JOB_TYPES, ProcessingJobType
 from app.processing.exceptions import _sanitize_message
+from app.services.ai_orchestrator import AIOrchestrator
+from app.services.metrics import get_metrics_registry
 from app.services.processing_orchestrator import ProcessingOrchestrator
 from app.services.processing_queue import (
     ClaimedJobLease,
@@ -33,10 +38,12 @@ class ProcessingWorkerRunner:
         config: WorkerConfig,
         queue_service: ProcessingQueueService,
         orchestrator: ProcessingOrchestrator,
+        ai_orchestrator: AIOrchestrator | None = None,
     ) -> None:
         self._config = config
         self._queue = queue_service
         self._orchestrator = orchestrator
+        self._ai_orchestrator = ai_orchestrator
         self._stop_event: asyncio.Event | None = None
         self._stop_requested = False
         self._active_tasks: dict[asyncio.Task[None], ClaimedJobLease] = {}
@@ -44,6 +51,11 @@ class ProcessingWorkerRunner:
         self._jobs_retried = 0
         self._jobs_dead = 0
         self._jobs_lease_lost = 0
+        self._activity_seq = 0
+
+    @property
+    def activity_seq(self) -> int:
+        return self._activity_seq
 
     @property
     def worker_id(self) -> str:
@@ -90,12 +102,45 @@ class ProcessingWorkerRunner:
             return 0
 
         claim_limit = min(free_slots, self._config.max_jobs_per_poll)
-        claim_started_mono = time.monotonic()
-        leases = await self._queue.claim_next_jobs(
-            worker_id=self._config.worker_id,
-            limit=claim_limit,
-            lease_duration_seconds=self._config.lease_duration_seconds,
+        active_ai = sum(
+            1 for lease in self._active_tasks.values() if lease.job_type in AI_PROCESSING_JOB_TYPES
         )
+
+        claim_started_mono = time.monotonic()
+        if self._ai_orchestrator is None or active_ai >= self._config.ai_concurrency_limit:
+            leases = list(
+                await self._queue.claim_next_jobs(
+                    worker_id=self._config.worker_id,
+                    limit=claim_limit,
+                    lease_duration_seconds=self._config.lease_duration_seconds,
+                    job_types=(ProcessingJobType.DOCUMENT_PROCESSING.value,),
+                )
+            )
+        else:
+            leases = []
+            while len(leases) < claim_limit:
+                remaining_slots = claim_limit - len(leases)
+                claimed_ai = sum(1 for item in leases if item.job_type in AI_PROCESSING_JOB_TYPES)
+                ai_remaining = self._config.ai_concurrency_limit - active_ai - claimed_ai
+                if ai_remaining <= 0:
+                    det_extra = await self._queue.claim_next_jobs(
+                        worker_id=self._config.worker_id,
+                        limit=remaining_slots,
+                        lease_duration_seconds=self._config.lease_duration_seconds,
+                        job_types=(ProcessingJobType.DOCUMENT_PROCESSING.value,),
+                    )
+                    leases.extend(det_extra)
+                    break
+                step_limit = min(remaining_slots, ai_remaining)
+                batch = await self._queue.claim_next_jobs(
+                    worker_id=self._config.worker_id,
+                    limit=step_limit,
+                    lease_duration_seconds=self._config.lease_duration_seconds,
+                    job_types=None,
+                )
+                leases.extend(batch)
+                if len(batch) < step_limit:
+                    break
         if self._stop_requested:
             for lease in leases:
                 await self._queue.release_job_on_shutdown(
@@ -353,26 +398,48 @@ class ProcessingWorkerRunner:
                 worker_id=lease.worker_id,
             )
 
+        async def _fenced_ai_complete_hook(session: Any, _exec: AIExecution) -> None:
+            await self._queue.mark_claimed_completed_in_session(
+                session,
+                job_id=lease.job_id,
+                claim_token=lease.claim_token,
+                fencing_token=lease.fencing_token,
+                worker_id=lease.worker_id,
+            )
+
         hb_task = asyncio.create_task(
             _heartbeat_loop(),
             name=f"worker-hb-{lease.job_id}",
         )
         try:
-            exec_coro = self._orchestrator.process_existing_execution(
-                lease.execution_id,
-                document_id=lease.document_id,
-                persist_failure_on_error=False,
-                persist_cancellation_on_cancel=False,
-                on_before_commit_completion=_fenced_complete_hook,
-            )
+            is_ai_job = lease.job_type != ProcessingJobType.DOCUMENT_PROCESSING.value
+            if is_ai_job:
+                if self._ai_orchestrator is None or lease.ai_execution_id is None:
+                    raise RuntimeError("Claimed AI job without configured AIOrchestrator.")
+                exec_coro: Any = self._ai_orchestrator.process_existing_execution(
+                    lease.ai_execution_id,
+                    document_id=lease.document_id,
+                    on_before_commit_completion=_fenced_ai_complete_hook,
+                )
+            else:
+                if lease.execution_id is None:
+                    raise RuntimeError("Claimed document processing job missing execution_id.")
+                exec_coro = self._orchestrator.process_existing_execution(
+                    lease.execution_id,
+                    document_id=lease.document_id,
+                    persist_failure_on_error=False,
+                    persist_cancellation_on_cancel=False,
+                    on_before_commit_completion=_fenced_complete_hook,
+                )
             exec_task = asyncio.create_task(exec_coro, name=f"worker-exec-{lease.job_id}")
             await exec_task
             self._jobs_succeeded += 1
             logger.info(
-                "Worker %s completed job %s (execution=%s, attempt=%d/%d, fence=%d)",
+                "Worker %s completed job %s (type=%s, exec=%s, attempt=%d/%d, fence=%d)",
                 lease.worker_id,
                 lease.job_id,
-                lease.execution_id,
+                lease.job_type,
+                lease.execution_id or lease.ai_execution_id,
                 lease.attempt_count,
                 lease.max_attempts,
                 lease.fencing_token,
@@ -428,6 +495,11 @@ class ProcessingWorkerRunner:
                 )
                 if updated.status == "retry_scheduled":
                     self._jobs_retried += 1
+                    if lease.job_type in AI_PROCESSING_JOB_TYPES:
+                        get_metrics_registry().record_ai_failure(
+                            retried=True,
+                            is_timeout=isinstance(exc, (TimeoutError, AIProviderTimeoutError)),
+                        )
                     logger.warning(
                         "Worker %s scheduled retry for job %s (attempt=%d/%d, code=%s)",
                         lease.worker_id,
@@ -438,6 +510,11 @@ class ProcessingWorkerRunner:
                     )
                 elif updated.status == "dead":
                     self._jobs_dead += 1
+                    if lease.job_type in AI_PROCESSING_JOB_TYPES:
+                        get_metrics_registry().record_ai_failure(
+                            retried=False,
+                            is_timeout=isinstance(exc, (TimeoutError, AIProviderTimeoutError)),
+                        )
                     logger.error(
                         "Worker %s moved job %s to dead status (attempt=%d/%d, code=%s)",
                         lease.worker_id,
@@ -458,6 +535,7 @@ class ProcessingWorkerRunner:
                     _sanitize_message(str(handle_exc)),
                 )
         finally:
+            self._activity_seq += 1
             reset_correlation_id(corr_token)
             job_finished.set()
             if not hb_task.done():

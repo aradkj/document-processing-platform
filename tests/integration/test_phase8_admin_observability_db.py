@@ -346,7 +346,7 @@ async def test_phase8_queue_worker_audit_health_and_metrics_db(
         assert r_sys.status_code == 200
         sys_data = r_sys.json()
         assert sys_data["database"]["connected"] is True
-        assert sys_data["database"]["alembic_revision"] == "0018_phase8_admin_observability"
+        assert sys_data["database"]["alembic_revision"] == "0019_phase10_ai_intelligence"
         assert sys_data["storage"]["capacity_supported"] is True
         assert sys_data["storage"]["total_bytes"] > 0
 

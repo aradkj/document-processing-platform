@@ -10,9 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.providers.registry import AIProviderRegistry
 from app.api.deps import require_admin
+from app.api.v1.ai import get_ai_registry
 from app.core.config import Settings, get_settings
 from app.core.correlation import resolve_request_correlation_id
+from app.db.models.ai_execution import AILifecycleStatus, AITaskType
 from app.db.models.audit_event import AuditOutcome
 from app.db.models.processing_job import ProcessingJobStatus
 from app.db.models.user import User
@@ -31,12 +34,15 @@ from app.schemas.admin import (
     PaginatedAdminUsersResponse,
     QueueOverviewResponse,
 )
+from app.schemas.ai import AdminAIMetricsResponse, PaginatedAdminAIExecutionsResponse
 from app.services.admin import (
     WORKER_STALE_THRESHOLD_SECONDS,
     AdminConflictError,
     AdminNotFoundError,
+    AdminServiceUnavailableError,
     AdminValidationError,
     format_prometheus_metrics,
+    get_admin_ai_metrics,
     get_admin_job,
     get_admin_job_events,
     get_admin_metrics,
@@ -44,6 +50,7 @@ from app.services.admin import (
     get_admin_user,
     get_admin_worker,
     get_queue_overview,
+    list_admin_ai_executions,
     list_admin_audit_events,
     list_admin_jobs,
     list_admin_users,
@@ -275,19 +282,24 @@ async def admin_list_audit_events_endpoint(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PaginatedAdminAuditEventsResponse:
     """Query immutable audit events with bounded pagination and sanitized metadata."""
-    items, total = await list_admin_audit_events(
-        session,
-        event_type=event_type,
-        outcome=outcome.value if outcome is not None else None,
-        actor_user_id=actor_user_id,
-        document_id=document_id,
-        share_id=share_id,
-        correlation_id=correlation_id,
-        created_from=created_from,
-        created_to=created_to,
-        limit=limit,
-        offset=offset,
-    )
+    try:
+        items, total = await list_admin_audit_events(
+            session,
+            event_type=event_type,
+            outcome=outcome.value if outcome is not None else None,
+            actor_user_id=actor_user_id,
+            document_id=document_id,
+            share_id=share_id,
+            correlation_id=correlation_id,
+            created_from=created_from,
+            created_to=created_to,
+            limit=limit,
+            offset=offset,
+        )
+    except AdminValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
     return PaginatedAdminAuditEventsResponse(
         items=items,
         total=total,
@@ -320,7 +332,13 @@ async def admin_metrics_endpoint(
     output_format: Annotated[Literal["json", "prometheus"], Query(alias="format")] = "json",
 ) -> Response:
     """Return low-cardinality HTTP, queue, worker, scan, and DB metrics."""
-    metrics = await get_admin_metrics(session)
+    try:
+        metrics = await get_admin_metrics(session)
+    except AdminServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     if output_format == "prometheus":
         return PlainTextResponse(
             content=format_prometheus_metrics(metrics),
@@ -329,4 +347,47 @@ async def admin_metrics_endpoint(
     return Response(
         content=metrics.model_dump_json(),
         media_type="application/json",
+    )
+
+
+@router.get(
+    "/ai/metrics",
+    response_model=AdminAIMetricsResponse,
+    summary="Low-cardinality AI, OCR, and embedding metrics (admin)",
+)
+async def admin_ai_metrics_endpoint(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    registry: Annotated[AIProviderRegistry, Depends(get_ai_registry)],
+) -> AdminAIMetricsResponse:
+    """Return bounded AI metrics and queue depth without exposing document contents."""
+    return await get_admin_ai_metrics(session, registry=registry)
+
+
+@router.get(
+    "/ai/executions",
+    response_model=PaginatedAdminAIExecutionsResponse,
+    summary="Inspect AI/OCR execution history metadata (admin)",
+)
+async def admin_list_ai_executions_endpoint(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    task_type: Annotated[AITaskType | None, Query()] = None,
+    exec_status: Annotated[AILifecycleStatus | None, Query(alias="status")] = None,
+    document_id: Annotated[uuid.UUID | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> PaginatedAdminAIExecutionsResponse:
+    """List metadata-only AI execution history without leaking document text or results."""
+    items, total = await list_admin_ai_executions(
+        session,
+        task_type=task_type.value if task_type is not None else None,
+        exec_status=exec_status.value if exec_status is not None else None,
+        document_id=document_id,
+        limit=limit,
+        offset=offset,
+    )
+    return PaginatedAdminAIExecutionsResponse(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
     )

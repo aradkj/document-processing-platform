@@ -11,6 +11,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.db.models.ai_execution import AIExecution
+    from app.db.models.document_embedding import DocumentEmbedding
+    from app.db.models.document_ocr_result import DocumentOCRResult
     from app.db.models.document_processing import DocumentProcessing
     from app.db.models.document_search_index import DocumentSearchIndex
     from app.db.models.document_share import DocumentShare
@@ -157,6 +160,28 @@ class Document(Base):
     )
     processing_runs: Mapped[list["DocumentProcessing"]] = relationship(
         "DocumentProcessing",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    ai_executions: Mapped[list["AIExecution"]] = relationship(
+        "AIExecution",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
+    ocr_result: Mapped["DocumentOCRResult | None"] = relationship(
+        "DocumentOCRResult",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+        lazy="raise",
+    )
+    embeddings: Mapped[list["DocumentEmbedding"]] = relationship(
+        "DocumentEmbedding",
         back_populates="document",
         cascade="all, delete-orphan",
         passive_deletes=True,

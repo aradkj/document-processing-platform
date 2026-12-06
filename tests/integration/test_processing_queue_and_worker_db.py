@@ -383,6 +383,8 @@ async def test_pg_stale_lease_reclamation_fencing_and_crash_windows(
                     worker_id="w-old",
                 )
 
+            assert claimed1.execution_id is not None
+            assert claimed2.execution_id is not None
             with pytest.raises(JobLeaseLostError):
                 await orch.process_existing_execution(
                     claimed1.execution_id,
@@ -427,6 +429,7 @@ async def test_pg_stale_lease_reclamation_fencing_and_crash_windows(
                 doc_after_persist.id, registry=rt.registry, max_attempts=3
             )
             claimed_b = (await q.claim_next_jobs(worker_id="w-crash", limit=1))[0]
+            assert claimed_b.execution_id is not None
             # Simulate crash right after execution commit without queue completion hook
             await orch.process_existing_execution(claimed_b.execution_id)
 
@@ -1038,6 +1041,7 @@ async def test_pg_exhaustive_transition_matrix_constraints_and_document_reproces
                     worker_id="w-matrix",
                 )
 
+            assert claimed2.execution_id is not None
             await orch.process_existing_execution(
                 claimed2.execution_id,
                 on_before_commit_completion=_complete_hook,
@@ -1181,6 +1185,7 @@ async def test_pg_deletion_while_claimed_worker_restart_and_commit_reconciliatio
                     injected_commit_drop = True
                     raise OperationalError("COMMIT", {}, Exception("Connection lost after ACK"))
 
+            assert claimed_c.execution_id is not None
             with patch.object(real_commit_cls, "commit", _commit_then_drop):
                 outcome_c = await orch.process_existing_execution(
                     claimed_c.execution_id,

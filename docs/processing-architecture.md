@@ -4,7 +4,7 @@
 
 The processing architecture establishes a decoupled, extensible, secure, and independently testable execution engine for the Document Processing Platform.
 
-Phase 4.1 defines the contracts, data structures, processor interfaces, registry, format detection foundation, stream replay adapters, and exception hierarchy without implementing concrete format parsers (PDF, image, OCR), database persistence, or asynchronous worker infrastructure.
+Phase 4.1 defines the contracts, data structures, processor interfaces, registry, format detection foundation, stream replay adapters, and exception hierarchy without implementing concrete format parsers (PDF, image, OCR), database persistence, or asynchronous worker infrastructure. (Deterministic PDF/Image extraction ships in Phases 4.3–4.4; Phase 10 adds an orthogonal AI/OCR execution layer in `app/ai/` and `app/services/ai_orchestrator.py` without altering deterministic processor contracts.)
 
 ### Architectural Responsibilities
 - **Decoupled Orchestration**: The processing subsystem operates independently of FastAPI request objects, HTTP transports, and PostgreSQL ORM sessions.

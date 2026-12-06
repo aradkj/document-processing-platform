@@ -36,13 +36,41 @@ class HttpMetricsSnapshot:
     total_4xx_errors: int
 
 
+@dataclass(frozen=True, slots=True)
+class AIMetricsSnapshot:
+    """Bounded low-cardinality snapshot of AI, OCR, and embedding metrics."""
+
+    jobs_submitted: int
+    jobs_completed: int
+    jobs_failed: int
+    jobs_retried: int
+    ocr_completed: int
+    provider_timeouts: int
+    provider_errors: int
+    provider_requests_total: int
+    provider_latency_sum_ms: int
+    embeddings_generated: int
+    total_tokens_reported: int
+
+
 class MetricsRegistry:
-    """Thread-safe, bounded-cardinality in-memory HTTP metrics collector."""
+    """Thread-safe, bounded-cardinality in-memory HTTP and AI metrics collector."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts: dict[tuple[str, str], int] = {}
         self._duration_sums: dict[tuple[str, str], float] = {}
+        self._ai_jobs_submitted = 0
+        self._ai_jobs_completed = 0
+        self._ai_jobs_failed = 0
+        self._ai_jobs_retried = 0
+        self._ai_ocr_completed = 0
+        self._ai_provider_timeouts = 0
+        self._ai_provider_errors = 0
+        self._ai_provider_requests_total = 0
+        self._ai_provider_latency_sum_ms = 0
+        self._ai_embeddings_generated = 0
+        self._ai_total_tokens_reported = 0
 
     def record_http_request(
         self, *, method: str, status_code: int, duration_seconds: float
@@ -82,11 +110,72 @@ class MetricsRegistry:
             total_4xx_errors=err_4xx,
         )
 
+    def record_ai_submitted(self) -> None:
+        with self._lock:
+            self._ai_jobs_submitted += 1
+
+    def record_ai_completed(
+        self,
+        *,
+        is_ocr: bool = False,
+        latency_ms: int | None = None,
+        total_tokens: int | None = None,
+        embeddings_count: int = 0,
+    ) -> None:
+        with self._lock:
+            self._ai_jobs_completed += 1
+            if is_ocr:
+                self._ai_ocr_completed += 1
+            if latency_ms is not None and latency_ms >= 0:
+                self._ai_provider_requests_total += 1
+                self._ai_provider_latency_sum_ms += latency_ms
+            if total_tokens is not None and total_tokens >= 0:
+                self._ai_total_tokens_reported += total_tokens
+            if embeddings_count > 0:
+                self._ai_embeddings_generated += embeddings_count
+
+    def record_ai_failure(self, *, retried: bool, is_timeout: bool = False) -> None:
+        with self._lock:
+            if retried:
+                self._ai_jobs_retried += 1
+            else:
+                self._ai_jobs_failed += 1
+            self._ai_provider_errors += 1
+            if is_timeout:
+                self._ai_provider_timeouts += 1
+
+    def ai_snapshot(self) -> AIMetricsSnapshot:
+        with self._lock:
+            return AIMetricsSnapshot(
+                jobs_submitted=self._ai_jobs_submitted,
+                jobs_completed=self._ai_jobs_completed,
+                jobs_failed=self._ai_jobs_failed,
+                jobs_retried=self._ai_jobs_retried,
+                ocr_completed=self._ai_ocr_completed,
+                provider_timeouts=self._ai_provider_timeouts,
+                provider_errors=self._ai_provider_errors,
+                provider_requests_total=self._ai_provider_requests_total,
+                provider_latency_sum_ms=self._ai_provider_latency_sum_ms,
+                embeddings_generated=self._ai_embeddings_generated,
+                total_tokens_reported=self._ai_total_tokens_reported,
+            )
+
     def reset(self) -> None:
         """Clear collected in-memory metrics (used in tests)."""
         with self._lock:
             self._counts.clear()
             self._duration_sums.clear()
+            self._ai_jobs_submitted = 0
+            self._ai_jobs_completed = 0
+            self._ai_jobs_failed = 0
+            self._ai_jobs_retried = 0
+            self._ai_ocr_completed = 0
+            self._ai_provider_timeouts = 0
+            self._ai_provider_errors = 0
+            self._ai_provider_requests_total = 0
+            self._ai_provider_latency_sum_ms = 0
+            self._ai_embeddings_generated = 0
+            self._ai_total_tokens_reported = 0
 
 
 _registry = MetricsRegistry()

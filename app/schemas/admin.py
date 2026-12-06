@@ -72,7 +72,9 @@ class AdminJobSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    execution_id: uuid.UUID
+    job_type: str = "document_processing"
+    execution_id: uuid.UUID | None = None
+    ai_execution_id: uuid.UUID | None = None
     document_id: uuid.UUID
     status: str
     attempt_count: int
@@ -124,7 +126,9 @@ class AdminJobEventsResponse(BaseModel):
     """Events correlated with a specific processing job."""
 
     job_id: uuid.UUID
-    execution_id: uuid.UUID
+    job_type: str = "document_processing"
+    execution_id: uuid.UUID | None = None
+    ai_execution_id: uuid.UUID | None = None
     document_id: uuid.UUID
     correlation_id: str | None = None
     events: list[AdminJobExecutionEvent]

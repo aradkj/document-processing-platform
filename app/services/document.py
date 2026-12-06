@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
 from app.db.models.document import Document
+from app.db.models.document_ocr_result import DocumentOCRResult
 from app.db.models.document_processing import DocumentProcessing
 from app.db.models.document_search_index import DocumentSearchIndex
 from app.db.models.document_tag import DocumentTag
@@ -525,7 +526,16 @@ async def list_documents(
                         DocumentSearchIndex.search_vector.op("@@")(ts_query),
                     )
                 )
-                conditions.append(or_(filename_cond, content_cond))
+                ocr_cond = exists(
+                    select(1)
+                    .select_from(DocumentOCRResult)
+                    .where(
+                        DocumentOCRResult.document_id == Document.id,
+                        DocumentOCRResult.user_id == user_id,
+                        DocumentOCRResult.search_vector.op("@@")(ts_query),
+                    )
+                )
+                conditions.append(or_(filename_cond, content_cond, ocr_cond))
             else:
                 conditions.append(filename_cond)
 
