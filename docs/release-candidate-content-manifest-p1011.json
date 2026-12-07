@@ -1,0 +1,124 @@
+{
+  "phase": "10.11",
+  "purpose": "Proposed Release Candidate Content Manifest (Preparation Only — Not Committed/Tagged/Released)",
+  "git_state": {
+    "branch": "main",
+    "head_commit": "f4d824fb88ff48f7ef6eac9cc652450804f6dce7",
+    "previous_baseline_commit": "e5b4615582d6f2af181ba21676dbc5ea04dd1ec1",
+    "working_tree_clean_before_p1011_docs": true,
+    "release_tag_created": false,
+    "signed_provenance": false
+  },
+  "alembic_head": "0019_phase10_ai_intelligence",
+  "lockfiles": {
+    "requirements_lock_sha256": "4ae27ca58db164201f221206037ced9268431448e45ae9bc5dc971ed24828435",
+    "uv_lock_sha256": "bcc10fcef10832d7283ab6fd557dea24979e28b15799a35bc3332aaa5770c67f"
+  },
+  "groups": [
+    {
+      "category": "1. Production source",
+      "include_in_release": true,
+      "files": [
+        "app/ai/prompts.py",
+        "app/ai/providers/openai_compat.py",
+        "app/ai/providers/registry.py",
+        "app/ai/providers/tesseract_ocr.py",
+        "app/ai/validation.py",
+        "app/api/v1/ai.py",
+        "app/core/config.py",
+        "app/core/logging.py",
+        "app/ops/backup_restore.py",
+        "app/processing/processors/_runtime.py",
+        "app/services/ai_orchestrator.py",
+        "app/services/processing_queue.py",
+        "app/services/semantic_search.py",
+        "app/workers/runner.py",
+        "pyproject.toml",
+        "requirements.lock",
+        "uv.lock"
+      ]
+    },
+    {
+      "category": "2. Unit or integration tests",
+      "include_in_release": true,
+      "files": [
+        "tests/unit/test_pdf_processor.py",
+        "tests/unit/test_phase9_production_hardening.py",
+        "tests/unit/test_phase10_ai_unit.py",
+        "tests/unit/test_phase10_7_backup_crypto_unit.py",
+        "tests/unit/test_phase10_8_adversarial_backup_unit.py",
+        "tests/unit/test_phase10_9_backup_pipeline_unit.py",
+        "tests/unit/test_phase10_10_release_gate_unit.py",
+        "tests/integration/test_phase10_1_audit_db.py",
+        "tests/integration/test_phase10_2_release_db.py",
+        "tests/integration/test_phase10_7_backup_audit_db.py"
+      ]
+    },
+    {
+      "category": "3. CI/CD configuration",
+      "include_in_release": true,
+      "files": [".github/workflows/ci.yml"]
+    },
+    {
+      "category": "4. Deployment configuration",
+      "include_in_release": true,
+      "files": [
+        ".env.example",
+        "Dockerfile",
+        "docker-compose.prod.yml",
+        "deploy/nginx/docplatform.conf"
+      ]
+    },
+    {
+      "category": "5. Operational documentation",
+      "include_in_release": true,
+      "files": [
+        "docs/ai-capacity-and-cost-controls.md",
+        "docs/ai-provider-configuration.md",
+        "docs/ai-security-and-privacy.md",
+        "docs/backup-encryption-format.md",
+        "docs/disaster-recovery.md",
+        "docs/ocr-operations.md",
+        "docs/production-deployment-checklist.md",
+        "docs/production-release-checklist.md",
+        "docs/semantic-search.md"
+      ]
+    },
+    {
+      "category": "6. Security and risk documentation",
+      "include_in_release": true,
+      "files": [
+        "docs/security-risk-register.md",
+        "docs/security-threat-model.md",
+        "docs/security-vulnerability-management.md"
+      ]
+    },
+    {
+      "category": "7. Release evidence",
+      "include_in_release": "retain_or_archive",
+      "files": [
+        "docs/release-evidence-p108.json",
+        "docs/release-evidence-p109.json",
+        "docs/release-evidence-p1010.json",
+        "docs/PHASE_10_11_RELEASE_CANDIDATE_PREPARATION.md",
+        "docs/release-candidate-content-manifest-p1011.json"
+      ]
+    },
+    {
+      "category": "9. Development-only / audit reports (human decision for release tag)",
+      "include_in_release": "optional_archive",
+      "files": [
+        "PHASE_10_1_AI_LAYER_AUDIT_AND_RELIABILITY_CERTIFICATION_REPORT.md",
+        "PHASE_10_2_PRODUCTION_RELEASE_READINESS_REPORT.md",
+        "PHASE_10_3_DEPENDENCY_REMEDIATION_AND_SUPPLY_CHAIN_CERTIFICATION_REPORT.md",
+        "PHASE_10_4_FINAL_CONTAINER_SECURITY_AND_RELEASE_CERTIFICATION_REPORT.md",
+        "PHASE_10_8_ADVERSARIAL_BACKUP_SECURITY_AND_RELEASE_CERTIFICATION_REPORT.md",
+        "PHASE_10_9_FINAL_BACKUP_PIPELINE_AND_RELEASE_INTEGRITY_CERTIFICATION_REPORT.md",
+        "PHASE_10_10_FINAL_RELEASE_GATE_AND_ARTIFACT_CERTIFICATION_REPORT.md",
+        "docs/PHASE_10_5_PRODUCTION_DEPLOYMENT_REHEARSAL_REPORT.md",
+        "docs/PHASE_10_6_CRYPTOGRAPHY_AND_RELEASE_CANDIDATE_REPORT.md",
+        "docs/PHASE_10_7_INDEPENDENT_SECURITY_AUDIT_REPORT.md"
+      ]
+    }
+  ]
+}
