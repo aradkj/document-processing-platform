@@ -46,19 +46,37 @@ SENSITIVE_KEYS = {
 }
 
 
+_RUNTIME_SECRET_VALUES: set[str] = set()
+
+
+def register_runtime_secret(value: str | None) -> None:
+    """Register a runtime credential value so structured logs/errors always redact it."""
+    if value and len(value.strip()) >= 8:
+        _RUNTIME_SECRET_VALUES.add(value.strip())
+
+
 def sanitize_text(text: str) -> str:
     """Sanitize sensitive patterns from free-form text strings."""
     sanitized = text
+    for secret_val in tuple(_RUNTIME_SECRET_VALUES):
+        if secret_val in sanitized:
+            sanitized = sanitized.replace(secret_val, "***")
     # 1. Mask database connection passwords
     sanitized = re.sub(r"://([^:]+):([^@]+)@", r"://\1:***@", sanitized)
     # 2. Mask HTTP Authorization Bearer tokens
     sanitized = re.sub(
         r"Bearer\s+[A-Za-z0-9\-_.~+/]+=*", r"Bearer ***", sanitized, flags=re.IGNORECASE
     )
-    # 3. Mask key-value patterns (stopping at delimiters including & for query strings)
+    # 3. Mask key-value & query-param secrets (stopping at delimiters including &)
     sanitized = re.sub(
         r"(password|passwd|secret|token|api_?key|access_token|refresh_token)[\"']?\s*[:=]\s*[\"']?([^\"'\s,&]+)",
         r"\1=***",
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(
+        r"([?&]key=)([^&\s]+)",
+        r"\1***",
         sanitized,
         flags=re.IGNORECASE,
     )
@@ -69,8 +87,10 @@ def sanitize_text(text: str) -> str:
         sanitized,
         flags=re.IGNORECASE,
     )
-    # 5. Mask common provider API key prefixes (sk-..., rk-..., pk-...)
+    # 5. Mask common provider API key prefixes (sk-..., AIza..., hf_..., gsk_..., xai-...)
     sanitized = re.sub(r"\bsk-[A-Za-z0-9\-_]{12,}", "sk-***", sanitized)
+    sanitized = re.sub(r"\bAIza[0-9A-Za-z\-_]{16,}", "AIza***", sanitized)
+    sanitized = re.sub(r"\b(hf_|gsk_|xai-)[A-Za-z0-9\-_]{12,}", r"\1***", sanitized)
     # 6. Redact public share bearer tokens embedded in URL paths
     return redact_share_tokens(sanitized)
 

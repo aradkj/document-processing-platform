@@ -674,6 +674,7 @@ class ProcessingQueueService:
         limit: int = 1,
         lease_duration_seconds: float | None = None,
         job_types: Sequence[str] | None = None,
+        ai_starvation_age_seconds: float = 10.0,
     ) -> list[ClaimedJobLease]:
         """Atomically claim up to `limit` due jobs using SELECT ... FOR UPDATE SKIP LOCKED."""
         if limit < 1:
@@ -705,8 +706,14 @@ class ProcessingQueueService:
                         return []
                     filters.append(ProcessingJob.job_type.in_(allowed))
 
+                # Anti-starvation aging: deterministic jobs get priority over freshly queued
+                # AI jobs, but aged AI jobs promote to lane_priority=0 once overdue.
+                aging_cutoff = func.clock_timestamp() - timedelta(
+                    seconds=max(0.0, ai_starvation_age_seconds)
+                )
                 lane_priority = case(
                     (ProcessingJob.job_type == ProcessingJobType.DOCUMENT_PROCESSING.value, 0),
+                    (ProcessingJob.available_at <= aging_cutoff, 0),
                     else_=1,
                 )
                 stmt = (

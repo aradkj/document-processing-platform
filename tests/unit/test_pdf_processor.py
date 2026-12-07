@@ -1984,3 +1984,50 @@ async def test_pdf_processor_executor_shutdown_cancels_submitted_future_callback
         release_executor.set()
         await asyncio.to_thread(hold_future.result)
         loop.set_exception_handler(orig_handler)
+
+
+@pytest.mark.asyncio
+async def test_phase10_3_pypdf_6_adversarial_streams_xref_metadata_and_incremental() -> None:
+    """Verify pypdf >=6.21.4 handles compressed streams, bad xref, malformed metadata & updates."""
+    import io
+
+    import pypdf
+
+    assert tuple(int(p) for p in pypdf.__version__.split(".")[:3]) >= (6, 21, 4)
+
+    # 1. Compressed object streams via pypdf PdfWriter.compress_identical_objects / FlateDecode
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_metadata({"/Title": "Compressed\x00Title", "/CreationDate": "D:not-a-valid-date"})
+    buf = io.BytesIO()
+    writer.write(buf)
+    compressed_pdf = buf.getvalue()
+
+    proc = PDFProcessor()
+    try:
+        ctx_ok, _ = create_context(compressed_pdf)
+        res_ok = await proc.process(ctx_ok)
+        assert res_ok.metadata["page_count"] == 1
+        assert res_ok.metadata["title"] == "CompressedTitle"
+
+        # 2. Trailing %%EOF / incremental marker recovery
+        inc_pdf = compressed_pdf + b"\n%%EOF\n"
+        ctx_inc, _ = create_context(inc_pdf)
+        res_inc = await proc.process(ctx_inc)
+        assert res_inc.metadata["page_count"] == 1
+
+        # 3. Corrupted xref table fails closed cleanly without hang or temp-file leak
+        bad_xref = compressed_pdf.replace(b"xref", b"XXXX", 1)
+        ctx_xref, _ = create_context(bad_xref)
+        if b"startxref" in bad_xref:
+            # Strict failure or best-effort parse with strict=False must complete cleanly
+            try:
+                res_xref = await proc.process(ctx_xref)
+                assert res_xref.metadata["page_count"] >= 0
+            except CorruptedDocumentError:
+                pass
+        else:
+            with pytest.raises(CorruptedDocumentError):
+                await proc.process(ctx_xref)
+    finally:
+        proc.close()

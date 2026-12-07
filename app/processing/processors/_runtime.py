@@ -35,7 +35,12 @@ _deferred_cleanup_overflow_count: int = 0
 _deferred_cleanup_manifest_path: str = os.path.join(
     tempfile.gettempdir(), f"docplatform_deferred_cleanup_{os.getpid()}.manifest"
 )
-_KNOWN_TEMP_PREFIXES: tuple[str, ...] = ("pdf_proc_", "img_proc_")
+_KNOWN_TEMP_PREFIXES: tuple[str, ...] = (
+    "pdf_proc_",
+    "img_proc_",
+    "docplat_ocr_",
+    "docplat_ocr_src_",
+)
 
 try:
     from app.core.config import get_settings

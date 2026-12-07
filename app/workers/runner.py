@@ -45,6 +45,7 @@ class ProcessingWorkerRunner:
         self._orchestrator = orchestrator
         self._ai_orchestrator = ai_orchestrator
         self._stop_event: asyncio.Event | None = None
+        self._poll_lock: asyncio.Lock | None = None
         self._stop_requested = False
         self._active_tasks: dict[asyncio.Task[None], ClaimedJobLease] = {}
         self._jobs_succeeded = 0
@@ -52,6 +53,14 @@ class ProcessingWorkerRunner:
         self._jobs_dead = 0
         self._jobs_lease_lost = 0
         self._activity_seq = 0
+        self._det_priority_streak = 0
+        self._ai_claim_streak = 0
+        self._max_priority_streak = 3
+
+    def _get_poll_lock(self) -> asyncio.Lock:
+        if self._poll_lock is None:
+            self._poll_lock = asyncio.Lock()
+        return self._poll_lock
 
     @property
     def activity_seq(self) -> int:
@@ -94,71 +103,129 @@ class ProcessingWorkerRunner:
 
     async def process_once(self) -> int:
         """Run one bounded poll + claim cycle and launch tasks up to free concurrency."""
-        if self._stop_requested:
-            return 0
-        self._prune_done_tasks()
-        free_slots = self._config.concurrency - len(self._active_tasks)
-        if free_slots <= 0:
-            return 0
+        async with self._get_poll_lock():
+            if self._stop_requested:
+                return 0
+            self._prune_done_tasks()
+            free_slots = self._config.concurrency - len(self._active_tasks)
+            if free_slots <= 0:
+                return 0
 
-        claim_limit = min(free_slots, self._config.max_jobs_per_poll)
-        active_ai = sum(
-            1 for lease in self._active_tasks.values() if lease.job_type in AI_PROCESSING_JOB_TYPES
-        )
+            claim_limit = min(free_slots, self._config.max_jobs_per_poll)
+            active_ai = sum(
+                1
+                for lease in self._active_tasks.values()
+                if lease.job_type in AI_PROCESSING_JOB_TYPES
+            )
 
-        claim_started_mono = time.monotonic()
+            claim_started_mono = time.monotonic()
+            leases = await self._claim_fair_batch(
+                claim_limit=claim_limit,
+                active_ai=active_ai,
+            )
+            if self._stop_requested:
+                for lease in leases:
+                    await self._queue.release_job_on_shutdown(
+                        job_id=lease.job_id,
+                        claim_token=lease.claim_token,
+                        fencing_token=lease.fencing_token,
+                        worker_id=lease.worker_id,
+                        reason="Worker shutdown began during claim cycle.",
+                    )
+                return 0
+            for lease in leases:
+                task = asyncio.create_task(
+                    self._execute_claimed_job(lease, claim_started_mono=claim_started_mono),
+                    name=f"worker-job-{lease.job_id}",
+                )
+                task.add_done_callback(self._consume_task_exception)
+                self._active_tasks[task] = lease
+            return len(leases)
+
+    async def _claim_fair_batch(
+        self,
+        *,
+        claim_limit: int,
+        active_ai: int,
+    ) -> list[ClaimedJobLease]:
+        """Claim a bounded batch honoring AI concurrency cap and anti-starvation turn bounds."""
+        det_types = (ProcessingJobType.DOCUMENT_PROCESSING.value,)
+        ai_types = tuple(AI_PROCESSING_JOB_TYPES)
+
         if self._ai_orchestrator is None or active_ai >= self._config.ai_concurrency_limit:
-            leases = list(
+            return list(
                 await self._queue.claim_next_jobs(
                     worker_id=self._config.worker_id,
                     limit=claim_limit,
                     lease_duration_seconds=self._config.lease_duration_seconds,
-                    job_types=(ProcessingJobType.DOCUMENT_PROCESSING.value,),
+                    job_types=det_types,
                 )
             )
-        else:
-            leases = []
-            while len(leases) < claim_limit:
-                remaining_slots = claim_limit - len(leases)
-                claimed_ai = sum(1 for item in leases if item.job_type in AI_PROCESSING_JOB_TYPES)
-                ai_remaining = self._config.ai_concurrency_limit - active_ai - claimed_ai
-                if ai_remaining <= 0:
-                    det_extra = await self._queue.claim_next_jobs(
-                        worker_id=self._config.worker_id,
-                        limit=remaining_slots,
-                        lease_duration_seconds=self._config.lease_duration_seconds,
-                        job_types=(ProcessingJobType.DOCUMENT_PROCESSING.value,),
-                    )
-                    leases.extend(det_extra)
-                    break
-                step_limit = min(remaining_slots, ai_remaining)
-                batch = await self._queue.claim_next_jobs(
+
+        leases: list[ClaimedJobLease] = []
+        # 1. Prevent AI starvation under continuous deterministic arrivals
+        if self._det_priority_streak >= self._max_priority_streak:
+            ai_avail = self._config.ai_concurrency_limit - active_ai
+            if ai_avail > 0:
+                ai_batch = await self._queue.claim_next_jobs(
                     worker_id=self._config.worker_id,
-                    limit=step_limit,
+                    limit=min(claim_limit, ai_avail),
                     lease_duration_seconds=self._config.lease_duration_seconds,
-                    job_types=None,
+                    job_types=ai_types,
                 )
-                leases.extend(batch)
-                if len(batch) < step_limit:
-                    break
-        if self._stop_requested:
-            for lease in leases:
-                await self._queue.release_job_on_shutdown(
-                    job_id=lease.job_id,
-                    claim_token=lease.claim_token,
-                    fencing_token=lease.fencing_token,
-                    worker_id=lease.worker_id,
-                    reason="Worker shutdown began during claim cycle.",
-                )
-            return 0
-        for lease in leases:
-            task = asyncio.create_task(
-                self._execute_claimed_job(lease, claim_started_mono=claim_started_mono),
-                name=f"worker-job-{lease.job_id}",
+                leases.extend(ai_batch)
+            self._det_priority_streak = 0
+        # 2. Prevent det starvation if concurrency <= ai_concurrency_limit under AI bursts
+        elif (
+            self._config.concurrency <= self._config.ai_concurrency_limit
+            and self._ai_claim_streak >= self._max_priority_streak
+        ):
+            det_batch = await self._queue.claim_next_jobs(
+                worker_id=self._config.worker_id,
+                limit=claim_limit,
+                lease_duration_seconds=self._config.lease_duration_seconds,
+                job_types=det_types,
             )
-            task.add_done_callback(self._consume_task_exception)
-            self._active_tasks[task] = lease
-        return len(leases)
+            leases.extend(det_batch)
+            self._ai_claim_streak = 0
+
+        # 3. Fill remaining poll capacity while strictly bounding AI claims <= ai_concurrency_limit
+        while len(leases) < claim_limit:
+            remaining_slots = claim_limit - len(leases)
+            claimed_ai = sum(1 for item in leases if item.job_type in AI_PROCESSING_JOB_TYPES)
+            ai_remaining = self._config.ai_concurrency_limit - active_ai - claimed_ai
+            if ai_remaining <= 0:
+                det_extra = await self._queue.claim_next_jobs(
+                    worker_id=self._config.worker_id,
+                    limit=remaining_slots,
+                    lease_duration_seconds=self._config.lease_duration_seconds,
+                    job_types=det_types,
+                )
+                leases.extend(det_extra)
+                break
+            step_limit = min(remaining_slots, ai_remaining)
+            batch = await self._queue.claim_next_jobs(
+                worker_id=self._config.worker_id,
+                limit=step_limit,
+                lease_duration_seconds=self._config.lease_duration_seconds,
+                job_types=None,
+            )
+            leases.extend(batch)
+            if len(batch) < step_limit:
+                break
+
+        claimed_ai_total = sum(1 for item in leases if item.job_type in AI_PROCESSING_JOB_TYPES)
+        claimed_det_total = len(leases) - claimed_ai_total
+        if claimed_ai_total > 0:
+            self._det_priority_streak = 0
+            if claimed_det_total == 0:
+                self._ai_claim_streak += 1
+            else:
+                self._ai_claim_streak = 0
+        elif claimed_det_total > 0:
+            self._det_priority_streak += 1
+            self._ai_claim_streak = 0
+        return leases
 
     def _consume_task_exception(self, task: asyncio.Task[Any]) -> None:
         if task.done() and not task.cancelled():

@@ -8,8 +8,8 @@
 |---|---|---|
 | `AI_ENABLED` | `true` | Enables Phase 10 AI orchestration and semantic search routes. |
 | `AI_EXTERNAL_TRANSMISSION_ENABLED` | `false` | **Mandatory opt-in privacy gate.** When `false`, remote `openai_compatible` and `http` OCR backends fail closed (`403 AI_POLICY_VIOLATION`). |
-| `AI_LLM_PROVIDER` | `none` | `none`, `openai_compatible`, or `fake` (testing only). |
-| `AI_LLM_BASE_URL` | `None` | Must use `https://` in `production` when `AI_EXTERNAL_TRANSMISSION_ENABLED=true`. |
+| `AI_LLM_PROVIDER` | `none` | `none`, `openai_compatible` (aliases: `openai`, `openai-compatible`), or `fake` (testing only). |
+| `AI_LLM_BASE_URL` | `None` | Must use `https://` in `production` when external (non-loopback) transmission is enabled; metadata/userinfo URLs forbidden. |
 | `AI_LLM_API_KEY` | `None` | `repr=False`; injected strictly as `Authorization: Bearer ...` over HTTPS, never logged. |
 | `AI_LLM_MODEL` / `AI_LLM_MODEL_VERSION` | `gpt-4o-mini` / `v1` | Recorded alongside every `ai_executions` result for provenance. |
 | `AI_EMBEDDING_PROVIDER` | `none` | `none`, `openai_compatible`, or `fake`. |

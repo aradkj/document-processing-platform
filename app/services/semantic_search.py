@@ -12,6 +12,7 @@ from app.ai.exceptions import AIValidationError, EmbeddingModelMismatchError
 from app.ai.providers.registry import AIProviderRegistry
 from app.ai.validation import validate_and_normalize_embeddings
 from app.core.config import Settings, get_settings
+from app.db.models.document import Document
 from app.db.models.document_embedding import DocumentEmbedding
 
 
@@ -83,14 +84,21 @@ async def semantic_search_documents(
     )
     query_vec = query_vecs[0]
 
-    # Check compatibility if user has embeddings exclusively from a different model/dimension
+    # Check compatibility against active non-deleted, non-quarantined documents
+    active_doc_filters = (
+        DocumentEmbedding.user_id == user_id,
+        Document.user_id == user_id,
+        Document.deletion_pending_at.is_(None),
+        Document.quarantined_at.is_(None),
+    )
     compatible_count = int(
         (
             await session.execute(
                 select(func.count())
                 .select_from(DocumentEmbedding)
+                .join(Document, Document.id == DocumentEmbedding.document_id)
                 .where(
-                    DocumentEmbedding.user_id == user_id,
+                    *active_doc_filters,
                     DocumentEmbedding.model_name == provider.model_name,
                     DocumentEmbedding.model_version == provider.model_version,
                     DocumentEmbedding.dimensions == provider.dimensions,
@@ -104,7 +112,8 @@ async def semantic_search_documents(
                 await session.execute(
                     select(func.count())
                     .select_from(DocumentEmbedding)
-                    .where(DocumentEmbedding.user_id == user_id)
+                    .join(Document, Document.id == DocumentEmbedding.document_id)
+                    .where(*active_doc_filters)
                 )
             ).scalar_one()
         )
@@ -174,38 +183,8 @@ async def semantic_search_documents(
                     d.original_filename,
                     d.content_type,
                     db.sim AS semantic_score,
-                    GREATEST(
-                        COALESCE(
-                            ts_rank_cd(dsi.search_vector, plainto_tsquery('simple', :qtext)),
-                            0.0
-                        ),
-                        COALESCE(
-                            ts_rank_cd(ocr.search_vector, plainto_tsquery('simple', :qtext)),
-                            0.0
-                        )
-                    ) AS kw_score,
-                    (
-                        0.75 * db.sim
-                        + 0.25 * LEAST(
-                            1.0,
-                            GREATEST(
-                                COALESCE(
-                                    ts_rank_cd(
-                                        dsi.search_vector,
-                                        plainto_tsquery('simple', :qtext)
-                                    ),
-                                    0.0
-                                ),
-                                COALESCE(
-                                    ts_rank_cd(
-                                        ocr.search_vector,
-                                        plainto_tsquery('simple', :qtext)
-                                    ),
-                                    0.0
-                                )
-                            )
-                        )
-                    ) AS combined_score,
+                    kw.kw_score,
+                    (0.75 * db.sim + 0.25 * LEAST(1.0, kw.kw_score)) AS combined_score,
                     db.chunk_index,
                     db.page_number,
                     db.model_name,
@@ -216,6 +195,18 @@ async def semantic_search_documents(
                 INNER JOIN documents d ON d.id = db.document_id
                 LEFT JOIN document_search_index dsi ON dsi.document_id = d.id AND dsi.user_id = :uid
                 LEFT JOIN document_ocr_results ocr ON ocr.document_id = d.id AND ocr.user_id = :uid
+                CROSS JOIN LATERAL (
+                    SELECT GREATEST(
+                        COALESCE(
+                            ts_rank_cd(dsi.search_vector, plainto_tsquery('simple', :qtext)),
+                            0.0
+                        ),
+                        COALESCE(
+                            ts_rank_cd(ocr.search_vector, plainto_tsquery('simple', :qtext)),
+                            0.0
+                        )
+                    ) AS kw_score
+                ) AS kw
                 WHERE d.user_id = :uid
                   AND d.deletion_pending_at IS NULL
                   AND d.quarantined_at IS NULL
@@ -303,7 +294,26 @@ async def semantic_search_documents(
         )
 
     rows = (await session.execute(query_sql, sql_params)).mappings().all()
-    total = int(rows[0]["total_count"]) if rows else 0
+    if rows:
+        total = int(rows[0]["total_count"])
+    elif bounded_offset > 0:
+        total = int(
+            (
+                await session.execute(
+                    select(func.count(func.distinct(DocumentEmbedding.document_id)))
+                    .select_from(DocumentEmbedding)
+                    .join(Document, Document.id == DocumentEmbedding.document_id)
+                    .where(
+                        *active_doc_filters,
+                        DocumentEmbedding.model_name == provider.model_name,
+                        DocumentEmbedding.model_version == provider.model_version,
+                        DocumentEmbedding.dimensions == provider.dimensions,
+                    )
+                )
+            ).scalar_one()
+        )
+    else:
+        total = 0
     hits = [
         SemanticSearchHit(
             document_id=row["document_id"],

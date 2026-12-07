@@ -24,10 +24,17 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Install dependencies (hash-verified)
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install --require-hashes -r requirements.lock
+          pip install --no-deps -e ".[dev]"
+
+      - name: Verify lockfile & dependency vulnerabilities
+        run: |
+          pip install --no-cache-dir pip-audit uv
+          uv lock --check
+          pip-audit -r requirements.lock
 
       - name: Run Ruff check
         run: ruff check .
@@ -64,19 +71,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install OCR runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Install dependencies (hash-verified)
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install --require-hashes -r requirements.lock
+          pip install --no-deps -e ".[dev]"
 
-      - name: Run Alembic migrations
+      - name: Run Alembic migrations (upgrade/downgrade/upgrade)
         run: |
+          alembic upgrade head
+          alembic downgrade 0018_phase8_admin_observability
           alembic upgrade head
           alembic current
 
@@ -84,7 +99,7 @@ jobs:
         run: pytest -v
 
   docker-build:
-    name: Docker Image Build
+    name: Docker Image Build, Scan & SBOM
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [lint-and-typecheck, test]
@@ -100,5 +115,17 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          load: true
           push: false
           tags: docplatform-api:ci-test
+
+      - name: Non-root read-only container check
+        run: |
+          docker run --rm --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges:true docplatform-api:ci-test python -c "import app.main, pypdf; assert tuple(int(x) for x in pypdf.__version__.split('.')[:3]) >= (6,21,4); print('CONTAINER_OK')"
+
+      - name: Run Trivy scan & CycloneDX SBOM
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: "docplatform-api:ci-test"
+          format: "cyclonedx"
+          output: "sbom.cdx.json"

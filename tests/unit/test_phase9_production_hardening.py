@@ -78,6 +78,10 @@ def test_create_and_verify_pg_backup_uses_env_password_and_sha256_manifest(
         text: bool = True,
         timeout: int = 60,
     ) -> subprocess.CompletedProcess[str]:
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"{cmd[0]} (PostgreSQL) 16.16\n", "")
+        if "SHOW server_version_num" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "160015\n", "")
         captured_cmds.append(cmd)
         if env is not None:
             captured_envs.append(env)

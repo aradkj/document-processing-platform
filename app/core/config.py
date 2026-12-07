@@ -532,6 +532,13 @@ class Settings(BaseSettings):
             "for external cloud AI or OCR HTTP providers."
         ),
     )
+    AI_ALLOW_PRIVATE_NETWORK_ENDPOINTS: bool = Field(
+        default=False,
+        description=(
+            "Explicitly permit RFC1918/ULA private-network AI/OCR endpoints "
+            "(disabled by default to harden against SSRF)."
+        ),
+    )
     AI_LLM_PROVIDER: str = Field(
         default="none",
         description="Configured LLM provider ('none', 'openai_compatible', or 'fake').",
@@ -655,6 +662,18 @@ class Settings(BaseSettings):
         ge=1,
         le=100000,
         description="Per-user 24-hour quota of submitted AI/OCR executions.",
+    )
+    AI_SEARCH_RATE_LIMIT_REQUESTS: int = Field(
+        default=60,
+        ge=1,
+        le=10000,
+        description="Fixed-window max requests per user for semantic search.",
+    )
+    AI_SEARCH_RATE_LIMIT_WINDOW_SECONDS: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+        description="Fixed-window duration in seconds for semantic search rate limiting.",
     )
     AI_CLASSIFICATION_CATEGORIES: str = Field(
         default="invoice,contract,receipt,identity_document,report,letter,general",
@@ -800,18 +819,31 @@ class Settings(BaseSettings):
                     f"{normalized_root}"
                 )
             if self.AI_EXTERNAL_TRANSMISSION_ENABLED:
-                if self.AI_LLM_PROVIDER == "openai_compatible":
+                from app.ai.exceptions import AIValidationError
+                from app.ai.validation import validate_provider_endpoint_url
+
+                llm_norm = self.AI_LLM_PROVIDER.strip().lower()
+                if llm_norm in ("openai", "openai-compatible", "openai_compatible"):
                     if not self.AI_LLM_BASE_URL or not self.AI_LLM_BASE_URL.startswith("https://"):
                         raise ValueError(
                             "AI_LLM_BASE_URL must use HTTPS in production when external AI "
                             "transmission is enabled."
                         )
+                    try:
+                        validate_provider_endpoint_url(
+                            self.AI_LLM_BASE_URL,
+                            require_https_external=True,
+                            allow_private_networks=self.AI_ALLOW_PRIVATE_NETWORK_ENDPOINTS,
+                        )
+                    except AIValidationError as exc:
+                        raise ValueError(f"AI_LLM_BASE_URL is invalid: {exc}") from exc
                     if not self.AI_LLM_API_KEY:
                         raise ValueError(
                             "AI_LLM_API_KEY must be configured in production for "
                             "openai_compatible LLM provider."
                         )
-                if self.AI_EMBEDDING_PROVIDER == "openai_compatible":
+                emb_norm = self.AI_EMBEDDING_PROVIDER.strip().lower()
+                if emb_norm in ("openai", "openai-compatible", "openai_compatible"):
                     if not self.AI_EMBEDDING_BASE_URL or not self.AI_EMBEDDING_BASE_URL.startswith(
                         "https://"
                     ):
@@ -819,11 +851,36 @@ class Settings(BaseSettings):
                             "AI_EMBEDDING_BASE_URL must use HTTPS in production when external AI "
                             "transmission is enabled."
                         )
+                    try:
+                        validate_provider_endpoint_url(
+                            self.AI_EMBEDDING_BASE_URL,
+                            require_https_external=True,
+                            allow_private_networks=self.AI_ALLOW_PRIVATE_NETWORK_ENDPOINTS,
+                        )
+                    except AIValidationError as exc:
+                        raise ValueError(f"AI_EMBEDDING_BASE_URL is invalid: {exc}") from exc
                     if not self.AI_EMBEDDING_API_KEY:
                         raise ValueError(
                             "AI_EMBEDDING_API_KEY must be configured in production for "
                             "openai_compatible embedding provider."
                         )
+                ocr_norm = self.OCR_BACKEND.strip().lower()
+                if ocr_norm in ("http", "http-ocr", "remote"):
+                    if not self.OCR_HTTP_ENDPOINT or not self.OCR_HTTP_ENDPOINT.startswith(
+                        "https://"
+                    ):
+                        raise ValueError(
+                            "OCR_HTTP_ENDPOINT must use HTTPS in production when external HTTP OCR "
+                            "is enabled."
+                        )
+                    try:
+                        validate_provider_endpoint_url(
+                            self.OCR_HTTP_ENDPOINT,
+                            require_https_external=True,
+                            allow_private_networks=self.AI_ALLOW_PRIVATE_NETWORK_ENDPOINTS,
+                        )
+                    except AIValidationError as exc:
+                        raise ValueError(f"OCR_HTTP_ENDPOINT is invalid: {exc}") from exc
         return self
 
     @property
@@ -846,3 +903,21 @@ def get_settings() -> Settings:
 def clear_settings_cache() -> None:
     """Clear the cached settings instance (useful during testing)."""
     get_settings.cache_clear()
+
+
+def validate_production_environment(*, _env_file: str | None = None) -> Settings:
+    """Validate production settings fail-closed without logging any secret values."""
+    return Settings(_env_file=_env_file)
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        cfg = validate_production_environment(_env_file=None)
+        if cfg.APP_ENV != "production":
+            raise ValueError(f"Expected APP_ENV=production, got '{cfg.APP_ENV}'.")
+        print("OK: production configuration validated")
+    except Exception as exc:
+        print(f"CONFIG_VALIDATION_ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc

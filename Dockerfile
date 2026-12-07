@@ -12,10 +12,11 @@ ENV PYTHONUNBUFFERED=1 \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install project dependencies into virtual environment
-COPY pyproject.toml README.md ./
+# Install locked project dependencies deterministically into virtual environment
+COPY pyproject.toml requirements.lock README.md ./
 RUN pip install --upgrade pip && \
-    pip install .
+    pip install --require-hashes -r requirements.lock && \
+    pip install --no-deps .
 
 # Runner stage
 FROM python:3.12-slim AS runner
@@ -25,6 +26,18 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH"
+
+# Remove unused base-image setuptools, upgrade base pip, apply Debian security updates & OCR binaries
+RUN /usr/local/bin/python -m pip install --no-cache-dir --upgrade pip && \
+    /usr/local/bin/python -m pip uninstall -y setuptools && \
+    /opt/venv/bin/pip uninstall -y setuptools 2>/dev/null || true
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        tesseract-ocr \
+        tesseract-ocr-eng \
+        poppler-utils && \
+    rm -rf /var/lib/apt/lists/*
 
 # Copy virtual environment from builder stage
 COPY --from=builder /opt/venv /opt/venv

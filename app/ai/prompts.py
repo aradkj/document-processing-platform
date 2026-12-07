@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from app.ai.types import TextChunk
+
+_INVISIBLE_UNICODE_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_DELIMITER_BREAKOUT_RE = re.compile(r"<\s*/?\s*untrusted_document_content[^>]*>", re.IGNORECASE)
 
 PROMPT_VERSION_CLASSIFY = "classify.v1"
 PROMPT_VERSION_EXTRACT = "extract.v1"
@@ -24,8 +30,9 @@ class PromptEnvelope:
 
 
 def sanitize_prompt_source_text(text: str, *, max_chars: int) -> tuple[str, bool]:
-    """Strip null bytes and apply strict bounded context truncation without secrets."""
-    cleaned = (text or "").replace("\x00", "").strip()
+    """Strip null/bidi control chars, neutralize delimiter breakout, and bound length."""
+    cleaned = _INVISIBLE_UNICODE_RE.sub("", text or "")
+    cleaned = _DELIMITER_BREAKOUT_RE.sub("[filtered_delimiter]", cleaned).strip()
     if len(cleaned) <= max_chars:
         return cleaned, False
     return cleaned[:max_chars], True

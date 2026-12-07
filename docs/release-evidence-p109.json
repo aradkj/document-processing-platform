@@ -1,0 +1,39 @@
+{
+  "phase": "10.9",
+  "source_commit": "e5b4615582d6f2af181ba21676dbc5ea04dd1ec1",
+  "branch": "main",
+  "working_tree_clean": false,
+  "working_tree_note": "Dirty uncommitted candidate tree (Phases 10.1-10.9); not a tagged source-controlled release",
+  "alembic_head": "0019_phase10_ai_intelligence",
+  "base_image_digest": "python@sha256:2f17fc044b579bab302c2e8054d3a686e2cb9a83de48e70534b94cd8ebbe06a9",
+  "candidate_image_tag": "docplatform-api:p109",
+  "candidate_image_digest": "sha256:0c3910901e960a1ddfeeb2e17179cb1edf59fc5a07516e557e84031eba94a566",
+  "candidate_image_size_bytes": 613455715,
+  "candidate_image_created_at": "2026-12-07T17:42:45.310550261Z",
+  "requirements_lock_sha256": "4ae27ca58db164201f221206037ced9268431448e45ae9bc5dc971ed24828435",
+  "sbom_cyclonedx_sha256": "0d74e9f1e7bd56cb1cf89e20af708dc30978fddf9fabd720c40e553f896c4768",
+  "scanner": {
+    "tool": "trivy",
+    "version": "0.77.0",
+    "scan_timestamp_utc": "2026-12-07T17:43:19.624887443Z",
+    "pip_audit_vulnerabilities": 0,
+    "runtime_venv_vulnerabilities": 0,
+    "base_sbom_setuptools_findings": 3,
+    "debian_13_8_findings": {
+      "critical": 1,
+      "high": 85,
+      "medium": 177,
+      "low": 242,
+      "unknown": 16,
+      "fixable": 0
+    }
+  },
+  "verification": {
+    "windows_pytest": "1164 passed, 13 skipped, 3 warnings in 442.87s (exit 0)",
+    "linux_docker_pytest": "1174 passed, 3 skipped, 3 warnings in 176.09s (exit 0)",
+    "alembic_roundtrip": "0001 -> 0019 -> 0018 -> 0019 (exit 0)",
+    "hardened_smoke": "API_READY=200 API_EXIT=0 WORKER_EXIT=0"
+  },
+  "unresolved_risk_ids": ["R-01", "R-02", "R-03", "R-04", "R-05", "R-06", "R-07"],
+  "release_decision": "CONDITIONALLY RELEASE READY"
+}

@@ -3,16 +3,76 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import re
+import socket
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse, urlunparse
 
 from app.ai.exceptions import AIValidationError
 
-_HTML_TAG_RE = re.compile(r"<\s*/?\s*(script|iframe|object|embed|style|svg)[^>]*>", re.IGNORECASE)
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HTML_TAG_RE = re.compile(r"<\s*[a-zA-Z/!][^>]*>", re.IGNORECASE)
+_UNCLOSED_DANGEROUS_TAG_RE = re.compile(
+    r"<\s*(script|iframe|object|embed|style|svg|img|a)\b.*",
+    re.IGNORECASE | re.DOTALL,
+)
+_DANGEROUS_URI_RE = re.compile(
+    r"(javascript|vbscript)\s*:|data\s*:\s*(text/html|image/svg\+xml|application/xhtml\+xml)",
+    re.IGNORECASE,
+)
+_INLINE_EVENT_RE = re.compile(r"\bon[a-z]{2,20}\s*=", re.IGNORECASE)
+_CONTROL_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_METADATA_HOSTNAMES = frozenset({"metadata.google.internal", "metadata"})
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _validate_resolved_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_networks: bool = False,
+) -> bool:
+    """Validate an IP address (unwrapping IPv4-mapped IPv6) and return `is_loopback`."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        raise AIValidationError("IPv4-mapped IPv6 addresses are forbidden in provider endpoints.")
+    if ip_obj.is_link_local or str(ip_obj) in ("169.254.169.254", "100.100.100.200"):
+        raise AIValidationError("Link-local/cloud metadata provider IP is forbidden.")
+    if ip_obj.is_unspecified:
+        raise AIValidationError("Unspecified bind IP cannot be used as provider endpoint.")
+    if ip_obj.is_multicast:
+        raise AIValidationError("Multicast IP cannot be used as provider endpoint.")
+    if ip_obj.is_loopback:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        raise AIValidationError("Carrier-grade NAT (100.64.0.0/10) provider IP is forbidden.")
+    if ip_obj.is_reserved:
+        raise AIValidationError("Reserved non-global IP cannot be used as provider endpoint.")
+    if ip_obj.is_private or not ip_obj.is_global:
+        if allow_private_networks and ip_obj.is_private:
+            return False
+        raise AIValidationError(
+            "Private or non-global IP addresses are forbidden for provider endpoints."
+        )
+    return False
+
+
+def _is_alternate_numeric_ip(host: str) -> bool:
+    """Detect obfuscated integer, hex, octal, or shortened IPv4 hostnames (e.g. 2130706433)."""
+    labels = host.split(".")
+    if not labels or not all(
+        re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)", lbl, re.IGNORECASE) for lbl in labels
+    ):
+        return False
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return len(labels) == 1 and labels[0].isdigit()
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,10 +175,126 @@ def get_extraction_schema(schema_name: str) -> ExtractionSchemaDefinition:
     return schema
 
 
+def validate_provider_endpoint_url(
+    raw_url: str,
+    *,
+    require_https_external: bool = False,
+    allow_private_networks: bool = False,
+) -> tuple[str, bool]:
+    """Validate provider HTTP(S) endpoint URL and return `(normalized_url, is_external)`.
+
+    Blocks non-HTTP(S) schemes, embedded URL credentials, IPv6 zone IDs, alternate numeric
+    IP encodings, link-local/cloud metadata, unspecified, multicast, reserved, and (by default)
+    private/non-global IP ranges. Classifies only loopback addresses as non-external local host.
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise AIValidationError("Provider endpoint URL cannot be empty.")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise AIValidationError(
+            f"Unsupported provider URL scheme '{scheme or 'none'}'; expected http or https."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise AIValidationError("Provider URL must not contain embedded userinfo credentials.")
+    if "%" in (parsed.netloc or ""):
+        raise AIValidationError("Provider URL must not contain IPv6 zone identifiers.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise AIValidationError("Provider endpoint URL must include a valid hostname.")
+
+    if host in _METADATA_HOSTNAMES:
+        raise AIValidationError("Link-local/cloud metadata provider endpoints are forbidden.")
+
+    is_loopback = host == "localhost"
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+        is_loopback = _validate_resolved_ip(ip_obj, allow_private_networks=allow_private_networks)
+    except ValueError:
+        if _is_alternate_numeric_ip(host):
+            raise AIValidationError(
+                "Alternate numeric IP representations are forbidden in provider URLs."
+            ) from None
+
+    is_external = not is_loopback
+    if require_https_external and is_external and scheme != "https":
+        raise AIValidationError(
+            "External non-loopback AI/OCR provider endpoints must use HTTPS in production."
+        )
+    return cleaned.rstrip("/"), is_external
+
+
+def resolve_and_validate_provider_host(
+    raw_url: str,
+    *,
+    require_https_external: bool = False,
+    allow_private_networks: bool = False,
+    resolver: Callable[..., Sequence[Any]] | None = None,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Resolve provider hostname via DNS, validate every IP, and return pinned connect params.
+
+    Returns `(pinned_url, extra_headers, request_extensions)` so the HTTP client connects
+    directly to the validated IP (preventing DNS rebinding TOCTOU) while preserving `Host`
+    and TLS `sni_hostname` verification.
+    """
+    normalized_url, _ = validate_provider_endpoint_url(
+        raw_url,
+        require_https_external=require_https_external,
+        allow_private_networks=allow_private_networks,
+    )
+    parsed = urlparse(normalized_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return normalized_url, {}, {}
+    except ValueError:
+        pass
+
+    resolve_fn = resolver if resolver is not None else socket.getaddrinfo
+    try:
+        records = list(resolve_fn(host, port, type=socket.SOCK_STREAM))
+    except OSError as exc:
+        raise AIValidationError(f"Failed to resolve provider hostname '{host}'.") from exc
+    if not records:
+        raise AIValidationError(f"Provider hostname '{host}' returned no DNS addresses.")
+
+    validated_ips: list[tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, bool]] = []
+    for rec in records:
+        sockaddr = rec[4]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        ip_is_loopback = _validate_resolved_ip(
+            ip_obj, allow_private_networks=allow_private_networks
+        )
+        if host != "localhost" and ip_is_loopback:
+            raise AIValidationError(
+                f"Provider hostname '{host}' resolved to prohibited loopback IP."
+            )
+        validated_ips.append((ip_obj, ip_is_loopback))
+
+    if host == "localhost" and not all(lb for _, lb in validated_ips):
+        raise AIValidationError("Localhost provider hostname resolved to non-loopback IP.")
+
+    chosen_ip = validated_ips[0][0]
+    ip_host = f"[{chosen_ip}]" if isinstance(chosen_ip, ipaddress.IPv6Address) else str(chosen_ip)
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = urlunparse(parsed._replace(netloc=pinned_netloc))
+    headers = {"Host": parsed.netloc}
+    extensions: dict[str, Any] = {"sni_hostname": host} if scheme == "https" else {}
+    return pinned_url, headers, extensions
+
+
 def sanitize_rendered_text(value: str, *, max_len: int) -> str:
-    """Remove control chars and neutralize active script/HTML tags in model text."""
+    """Remove control/bidi chars and neutralize HTML tags, event handlers, and script URIs."""
     no_ctrl = _CONTROL_CHAR_RE.sub("", value)
-    safe = _HTML_TAG_RE.sub("[filtered_tag]", no_ctrl).strip()
+    safe = _HTML_TAG_RE.sub("[filtered_tag]", no_ctrl)
+    safe = _UNCLOSED_DANGEROUS_TAG_RE.sub("[filtered_tag]", safe)
+    safe = _DANGEROUS_URI_RE.sub("[filtered_uri]:", safe)
+    safe = _INLINE_EVENT_RE.sub("[filtered_attr]=", safe).strip()
     if len(safe) > max_len:
         raise AIValidationError("AI output exceeded maximum allowed text length.")
     return safe

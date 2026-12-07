@@ -8,6 +8,7 @@ import io
 import re
 import shutil
 import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import pypdf
 from PIL import Image, UnidentifiedImageError
 
 from app.ai.exceptions import (
+    AIProviderAuthenticationError,
     AIProviderRateLimitError,
     AIProviderTimeoutError,
     AIProviderUnavailableError,
@@ -23,9 +25,16 @@ from app.ai.exceptions import (
     AIUnsupportedFormatError,
     AIValidationError,
     OcrUnavailableError,
+    sanitize_ai_error_message,
 )
 from app.ai.types import OcrPageResult, OcrResultPayload
+from app.ai.validation import (
+    resolve_and_validate_provider_host,
+    validate_provider_endpoint_url,
+)
 
+_MAX_HTTP_OCR_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_HTTP_OCR_UPLOAD_BYTES = 50 * 1024 * 1024
 _SAFE_OCR_LANG_RE = re.compile(r"^[a-zA-Z_]{2,16}(\+[a-zA-Z_]{2,16})*$")
 _SUPPORTED_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/tiff", "image/webp"})
 
@@ -103,7 +112,28 @@ async def _run_subprocess_bounded(
         raise
 
     if proc.returncode != 0:
-        raise OcrUnavailableError(f"OCR process exited with non-zero code {proc.returncode}.")
+        stderr_txt = sanitize_ai_error_message(
+            _stderr_data.decode("utf-8", errors="replace"),
+            max_length=240,
+        )
+        lowered = stderr_txt.lower()
+        if any(
+            marker in lowered
+            for marker in (
+                "error opening data file",
+                "could not initialize tesseract",
+                "failed loading language",
+                "cannot read input",
+                "error reading",
+                "not a valid",
+                "syntax error",
+                "command line",
+            )
+        ):
+            raise AIValidationError(f"OCR rejected input or language configuration ({stderr_txt}).")
+        raise OcrUnavailableError(
+            f"OCR process exited with non-zero code {proc.returncode}: {stderr_txt}"
+        )
     return stdout_data
 
 
@@ -240,7 +270,6 @@ class TesseractOcrProvider:
         max_pages: int,
         max_image_pixels: int,
     ) -> list[Path]:
-        Image.MAX_IMAGE_PIXELS = max_image_pixels
         frames: list[Path] = []
         try:
             with Image.open(image_path) as img:
@@ -252,12 +281,20 @@ class TesseractOcrProvider:
                 for idx in range(n_frames):
                     img.seek(idx)
                     w, h = img.size
-                    if w * h > max_image_pixels:
+                    if w <= 0 or h <= 0 or (w * h) > max_image_pixels:
                         raise AIResourceLimitError("Image pixel dimensions exceed OCR limit.")
                     out_file = tmp_path / f"frame_{idx:04d}.png"
                     img.convert("RGB").save(out_file, format="PNG")
                     frames.append(out_file)
-        except (UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        except AIResourceLimitError:
+            raise
+        except (
+            UnidentifiedImageError,
+            Image.DecompressionBombError,
+            OSError,
+            SyntaxError,
+            ValueError,
+        ) as exc:
             raise AIValidationError(
                 "Invalid or oversized image cannot be processed for OCR."
             ) from exc
@@ -288,32 +325,54 @@ class TesseractOcrProvider:
                 timeout_seconds=timeout_seconds,
             )
             rendered = sorted(tmp_path.glob("page-*.png"))
-            # Verify pixel caps on rendered pages
-            Image.MAX_IMAGE_PIXELS = max_image_pixels
-            for rfile in rendered:
-                with Image.open(rfile) as img:
-                    if img.size[0] * img.size[1] > max_image_pixels:
-                        raise AIResourceLimitError("Rendered PDF page exceeds pixel limit.")
+            try:
+                for rfile in rendered:
+                    with Image.open(rfile) as img:
+                        if img.size[0] * img.size[1] > max_image_pixels:
+                            raise AIResourceLimitError("Rendered PDF page exceeds pixel limit.")
+            except AIResourceLimitError:
+                raise
+            except (
+                UnidentifiedImageError,
+                Image.DecompressionBombError,
+                OSError,
+                ValueError,
+            ) as exc:
+                raise AIValidationError(
+                    "Rendered PDF page could not be validated for OCR."
+                ) from exc
             return rendered
 
         # Fallback without Poppler: extract embedded raster images via pypdf cleanly
-        reader = pypdf.PdfReader(str(pdf_path), strict=False)
-        if reader.is_encrypted:
-            raise AIUnsupportedFormatError("Encrypted PDF cannot undergo OCR.")
-        if len(reader.pages) > max_pages:
-            raise AIResourceLimitError("PDF exceeds OCR page limit.")
-        Image.MAX_IMAGE_PIXELS = max_image_pixels
-        frames: list[Path] = []
-        for p_idx, page in enumerate(reader.pages, start=1):
-            for img_idx, img_obj in enumerate(getattr(page, "images", []), start=1):
-                out_file = tmp_path / f"pdf_p{p_idx:04d}_i{img_idx:02d}.png"
-                with Image.open(io.BytesIO(img_obj.data)) as pil_img:
-                    if pil_img.size[0] * pil_img.size[1] > max_image_pixels:
-                        raise AIResourceLimitError("Embedded PDF image exceeds OCR pixel limit.")
-                    pil_img.convert("RGB").save(out_file, format="PNG")
-                frames.append(out_file)
-                break  # 1 primary image per page bounded
-        return frames
+        try:
+            reader = pypdf.PdfReader(str(pdf_path), strict=False)
+            if reader.is_encrypted:
+                raise AIUnsupportedFormatError("Encrypted PDF cannot undergo OCR.")
+            if len(reader.pages) > max_pages:
+                raise AIResourceLimitError("PDF exceeds OCR page limit.")
+            frames: list[Path] = []
+            for p_idx, page in enumerate(reader.pages, start=1):
+                for img_idx, img_obj in enumerate(getattr(page, "images", []), start=1):
+                    out_file = tmp_path / f"pdf_p{p_idx:04d}_i{img_idx:02d}.png"
+                    with Image.open(io.BytesIO(img_obj.data)) as pil_img:
+                        if pil_img.size[0] * pil_img.size[1] > max_image_pixels:
+                            raise AIResourceLimitError(
+                                "Embedded PDF image exceeds OCR pixel limit."
+                            )
+                        pil_img.convert("RGB").save(out_file, format="PNG")
+                    frames.append(out_file)
+                    break  # 1 primary image per page bounded
+            return frames
+        except (AIResourceLimitError, AIUnsupportedFormatError, AIValidationError):
+            raise
+        except (
+            UnidentifiedImageError,
+            Image.DecompressionBombError,
+            OSError,
+            ValueError,
+            Exception,
+        ) as exc:
+            raise AIValidationError("Malformed PDF cannot be rasterized for OCR.") from exc
 
 
 class HttpOcrProvider:
@@ -325,10 +384,20 @@ class HttpOcrProvider:
         endpoint: str,
         api_key: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_input_bytes: int = _MAX_HTTP_OCR_UPLOAD_BYTES,
+        allow_private_networks: bool = False,
+        resolver: Callable[..., Sequence[Any]] | None = None,
     ) -> None:
-        self._endpoint = endpoint
+        normalized_url, is_external = validate_provider_endpoint_url(
+            endpoint, allow_private_networks=allow_private_networks
+        )
+        self._endpoint = normalized_url
+        self._is_external = is_external
         self._api_key = api_key
         self._transport = transport
+        self._max_input_bytes = max(1024, max_input_bytes)
+        self._allow_private_networks = allow_private_networks
+        self._resolver = resolver
 
     @property
     def provider_name(self) -> str:
@@ -344,7 +413,10 @@ class HttpOcrProvider:
 
     @property
     def requires_external_network(self) -> bool:
-        return True
+        _, is_external = validate_provider_endpoint_url(
+            self._endpoint, allow_private_networks=self._allow_private_networks
+        )
+        return is_external
 
     def is_available(self) -> bool:
         return bool(self._endpoint)
@@ -361,10 +433,23 @@ class HttpOcrProvider:
         timeout_seconds: float,
     ) -> OcrResultPayload:
         _ = max_image_pixels
+        normalized_endpoint, _ = validate_provider_endpoint_url(
+            self._endpoint, allow_private_networks=self._allow_private_networks
+        )
         safe_lang = validate_ocr_language(language)
+        if file_path.stat().st_size > self._max_input_bytes:
+            raise AIResourceLimitError("Document exceeds HTTP OCR upload byte budget.")
         headers: dict[str, str] = {}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        extensions: dict[str, Any] = {}
+        if self._transport is None or self._resolver is not None:
+            normalized_endpoint, extra_headers, extensions = resolve_and_validate_provider_host(
+                normalized_endpoint,
+                allow_private_networks=self._allow_private_networks,
+                resolver=self._resolver,
+            )
+            headers.update(extra_headers)
 
         file_bytes = file_path.read_bytes()
         files: dict[str, Any] = {"file": (file_path.name, file_bytes, content_type)}
@@ -374,12 +459,15 @@ class HttpOcrProvider:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout_seconds),
                 transport=self._transport,
+                follow_redirects=False,
+                trust_env=False,
             ) as client:
                 resp = await client.post(
-                    self._endpoint,
+                    normalized_endpoint,
                     headers=headers,
                     data=data,
                     files=files,
+                    extensions=extensions or None,
                 )
         except httpx.TimeoutException as exc:
             raise AIProviderTimeoutError("Remote OCR service timed out.") from exc
@@ -388,10 +476,18 @@ class HttpOcrProvider:
                 f"Remote OCR service unreachable: {type(exc).__name__}"
             ) from exc
 
+        if len(resp.content) > _MAX_HTTP_OCR_RESPONSE_BYTES:
+            raise AIValidationError("Remote OCR HTTP response exceeded maximum byte budget.")
+        if resp.status_code in (401, 403):
+            raise AIProviderAuthenticationError(
+                f"Remote OCR authentication rejected ({resp.status_code})."
+            )
         if resp.status_code == 429:
             raise AIProviderRateLimitError("Remote OCR rate limit exceeded.")
-        if resp.status_code != 200:
+        if resp.status_code >= 500 or resp.status_code == 408:
             raise AIProviderUnavailableError(f"Remote OCR failed ({resp.status_code}).")
+        if resp.status_code != 200:
+            raise AIValidationError(f"Remote OCR rejected request ({resp.status_code}).")
 
         payload = resp.json()
         raw_pages = payload.get("pages", [])

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import httpx
@@ -23,6 +23,7 @@ from app.ai.types import (
     StructuredLLMResponse,
     TokenUsage,
 )
+from app.ai.validation import resolve_and_validate_provider_host, validate_provider_endpoint_url
 
 _MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap on provider HTTP responses
 
@@ -65,12 +66,20 @@ class OpenAICompatibleLLMProvider:
         model_name: str,
         model_version: str = "v1",
         transport: httpx.AsyncBaseTransport | None = None,
+        allow_private_networks: bool = False,
+        resolver: Callable[..., Sequence[Any]] | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        normalized_url, is_external = validate_provider_endpoint_url(
+            base_url, allow_private_networks=allow_private_networks
+        )
+        self._base_url = normalized_url
+        self._is_external = is_external
         self._api_key = api_key
         self._model_name = model_name
         self._model_version = model_version
         self._transport = transport
+        self._allow_private_networks = allow_private_networks
+        self._resolver = resolver
 
     @property
     def provider_name(self) -> str:
@@ -86,7 +95,10 @@ class OpenAICompatibleLLMProvider:
 
     @property
     def requires_external_network(self) -> bool:
-        return True
+        _, is_external = validate_provider_endpoint_url(
+            self._base_url, allow_private_networks=self._allow_private_networks
+        )
+        return is_external
 
     @property
     def capabilities(self) -> frozenset[AICapability]:
@@ -100,11 +112,22 @@ class OpenAICompatibleLLMProvider:
         max_output_tokens: int = 1200,
         timeout_seconds: float = 30.0,
     ) -> StructuredLLMResponse:
-        endpoint = f"{self._base_url}/chat/completions"
+        normalized_base, _ = validate_provider_endpoint_url(
+            self._base_url, allow_private_networks=self._allow_private_networks
+        )
+        endpoint = f"{normalized_base}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        extensions: dict[str, Any] = {}
+        if self._transport is None or self._resolver is not None:
+            endpoint, extra_headers, extensions = resolve_and_validate_provider_host(
+                endpoint,
+                allow_private_networks=self._allow_private_networks,
+                resolver=self._resolver,
+            )
+            headers.update(extra_headers)
         payload = {
             "model": self._model_name,
             "temperature": 0.0,
@@ -120,8 +143,15 @@ class OpenAICompatibleLLMProvider:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout_seconds),
                 transport=self._transport,
+                follow_redirects=False,
+                trust_env=False,
             ) as client:
-                resp = await client.post(endpoint, headers=headers, json=payload)
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    extensions=extensions or None,
+                )
         except httpx.TimeoutException as exc:
             raise AIProviderTimeoutError("LLM provider request timed out.") from exc
         except httpx.HTTPError as exc:
@@ -168,13 +198,21 @@ class OpenAICompatibleEmbeddingProvider:
         model_version: str = "v1",
         dimensions: int = 1536,
         transport: httpx.AsyncBaseTransport | None = None,
+        allow_private_networks: bool = False,
+        resolver: Callable[..., Sequence[Any]] | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        normalized_url, is_external = validate_provider_endpoint_url(
+            base_url, allow_private_networks=allow_private_networks
+        )
+        self._base_url = normalized_url
+        self._is_external = is_external
         self._api_key = api_key
         self._model_name = model_name
         self._model_version = model_version
         self._dimensions = dimensions
         self._transport = transport
+        self._allow_private_networks = allow_private_networks
+        self._resolver = resolver
 
     @property
     def provider_name(self) -> str:
@@ -194,7 +232,10 @@ class OpenAICompatibleEmbeddingProvider:
 
     @property
     def requires_external_network(self) -> bool:
-        return True
+        _, is_external = validate_provider_endpoint_url(
+            self._base_url, allow_private_networks=self._allow_private_networks
+        )
+        return is_external
 
     async def embed_texts(
         self,
@@ -213,11 +254,22 @@ class OpenAICompatibleEmbeddingProvider:
                 latency_ms=0,
             )
 
-        endpoint = f"{self._base_url}/embeddings"
+        normalized_base, _ = validate_provider_endpoint_url(
+            self._base_url, allow_private_networks=self._allow_private_networks
+        )
+        endpoint = f"{normalized_base}/embeddings"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        extensions: dict[str, Any] = {}
+        if self._transport is None or self._resolver is not None:
+            endpoint, extra_headers, extensions = resolve_and_validate_provider_host(
+                endpoint,
+                allow_private_networks=self._allow_private_networks,
+                resolver=self._resolver,
+            )
+            headers.update(extra_headers)
         payload: dict[str, Any] = {
             "model": self._model_name,
             "input": list(texts),
@@ -227,8 +279,15 @@ class OpenAICompatibleEmbeddingProvider:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout_seconds),
                 transport=self._transport,
+                follow_redirects=False,
+                trust_env=False,
             ) as client:
-                resp = await client.post(endpoint, headers=headers, json=payload)
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    extensions=extensions or None,
+                )
         except httpx.TimeoutException as exc:
             raise AIProviderTimeoutError("Embedding provider request timed out.") from exc
         except httpx.HTTPError as exc:

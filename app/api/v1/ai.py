@@ -34,7 +34,7 @@ from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.correlation import get_correlation_id
 from app.db.models.ai_execution import AIExecution, AILifecycleStatus, AITaskType
-from app.db.models.document import Document
+from app.db.models.document import Document, DocumentScanStatus
 from app.db.models.document_ocr_result import DocumentOCRResult
 from app.db.models.user import User
 from app.db.session import get_db_session, get_session_factory
@@ -58,6 +58,7 @@ from app.services.processing_lifecycle import (
     DocumentPendingDeletionError,
 )
 from app.services.processing_queue import ProcessingQueueService
+from app.services.rate_limit import RateLimitExceededError, enforce_rate_limit
 from app.services.semantic_search import semantic_search_documents
 
 router = APIRouter(tags=["AI & Document Intelligence"])
@@ -288,6 +289,7 @@ async def _ensure_owned_active_document(
     *,
     document_id: uuid.UUID,
     user_id: uuid.UUID,
+    reject_quarantined: bool = False,
 ) -> Document:
     doc = (
         await session.execute(
@@ -300,6 +302,13 @@ async def _ensure_owned_active_document(
     ).scalar_one_or_none()
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    if reject_quarantined and (
+        doc.quarantined_at is not None or doc.scan_status == DocumentScanStatus.INFECTED.value
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document is quarantined due to malware detection",
+        )
     return doc
 
 
@@ -390,7 +399,12 @@ async def get_document_ai_execution_result(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AIExecutionResultResponse:
-    await _ensure_owned_active_document(session, document_id=document_id, user_id=current_user.id)
+    await _ensure_owned_active_document(
+        session,
+        document_id=document_id,
+        user_id=current_user.id,
+        reject_quarantined=True,
+    )
     row = (
         await session.execute(
             select(AIExecution).where(
@@ -448,7 +462,12 @@ async def get_document_ocr_result(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> DocumentOCRResponse:
-    await _ensure_owned_active_document(session, document_id=document_id, user_id=current_user.id)
+    await _ensure_owned_active_document(
+        session,
+        document_id=document_id,
+        user_id=current_user.id,
+        reject_quarantined=True,
+    )
     row = (
         await session.execute(
             select(DocumentOCRResult).where(
@@ -508,13 +527,30 @@ async def search_semantic_documents(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     registry: Annotated[AIProviderRegistry, Depends(get_ai_registry)],
 ) -> SemanticSearchResponse:
+    settings = get_settings()
+    try:
+        await enforce_rate_limit(
+            get_session_factory(),
+            scope="ai_semantic_search",
+            subject=str(current_user.id),
+            secret=settings.RATE_LIMIT_HMAC_SECRET,
+            limit=settings.AI_SEARCH_RATE_LIMIT_REQUESTS,
+            window_seconds=settings.AI_SEARCH_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except RateLimitExceededError as rl_exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Semantic search rate limit exceeded. Please retry later.",
+            headers={"Retry-After": str(rl_exc.retry_after_seconds)},
+        ) from rl_exc
+
     try:
         res = await semantic_search_documents(
             session,
             user_id=current_user.id,
             query=body.query,
             registry=registry,
-            settings=get_settings(),
+            settings=settings,
             limit=body.limit,
             offset=body.offset,
             hybrid=body.hybrid,

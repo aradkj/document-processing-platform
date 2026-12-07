@@ -110,6 +110,7 @@ class _PhaseAContext:
     request_params: dict[str, Any]
     source_text: str
     source_origin: str
+    source_ocr_seq: int | None
     correlation_id: str | None
 
 
@@ -140,42 +141,58 @@ async def _resolve_latest_document_text(
     session: AsyncSession,
     *,
     document_id: uuid.UUID,
-) -> tuple[str, str, uuid.UUID | None]:
-    """Return `(text, provenance_origin, source_processing_execution_id)` cleanly."""
+) -> tuple[str, str, uuid.UUID | None, int | None]:
+    """Return `(combined_text, provenance_origin, source_processing_execution_id, ocr_seq)`."""
     search_row = (
         await session.execute(
             select(DocumentSearchIndex).where(DocumentSearchIndex.document_id == document_id)
         )
     ).scalar_one_or_none()
-    if search_row is not None and search_row.extracted_text.strip():
-        return search_row.extracted_text, "deterministic_parser", search_row.execution_id
-
     ocr_row = (
         await session.execute(
             select(DocumentOCRResult).where(DocumentOCRResult.document_id == document_id)
         )
     ).scalar_one_or_none()
-    if ocr_row is not None and ocr_row.ocr_text.strip():
-        return ocr_row.ocr_text, "ocr", None
 
-    # Fall back to latest succeeded DocumentProcessing JSON result if index row hasn't populated
-    proc_row = (
-        await session.execute(
-            select(DocumentProcessing)
-            .where(
-                DocumentProcessing.document_id == document_id,
-                DocumentProcessing.status == ProcessingLifecycleStatus.SUCCEEDED.value,
+    det_text = search_row.extracted_text.strip() if search_row is not None else ""
+    det_proc_id = search_row.execution_id if search_row is not None else None
+    if not det_text:
+        # Fall back to latest succeeded DocumentProcessing JSON result if index row hasn't populated
+        proc_row = (
+            await session.execute(
+                select(DocumentProcessing)
+                .where(
+                    DocumentProcessing.document_id == document_id,
+                    DocumentProcessing.status == ProcessingLifecycleStatus.SUCCEEDED.value,
+                )
+                .order_by(DocumentProcessing.execution_seq.desc())
+                .limit(1)
             )
-            .order_by(DocumentProcessing.execution_seq.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if proc_row is not None and isinstance(proc_row.result, dict):
-        txt = proc_row.result.get("extracted_text")
-        if isinstance(txt, str) and txt.strip():
-            return txt, "deterministic_parser", proc_row.id
+        ).scalar_one_or_none()
+        if proc_row is not None:
+            det_proc_id = proc_row.id
+            if isinstance(proc_row.result, dict):
+                raw_txt = proc_row.result.get("extracted_text")
+                if isinstance(raw_txt, str):
+                    det_text = raw_txt.strip()
 
-    return "", "none", proc_row.id if proc_row is not None else None
+    ocr_text = ocr_row.ocr_text.strip() if ocr_row is not None else ""
+    ocr_seq = int(ocr_row.execution_seq) if ocr_row is not None else None
+
+    if det_text and ocr_text:
+        if det_text == ocr_text:
+            return det_text, "deterministic_parser", det_proc_id, ocr_seq
+        return (
+            f"{det_text}\n\n[OCR Extracted Text]\n{ocr_text}",
+            "deterministic_and_ocr",
+            det_proc_id,
+            ocr_seq,
+        )
+    if det_text:
+        return det_text, "deterministic_parser", det_proc_id, ocr_seq
+    if ocr_text:
+        return ocr_text, "ocr", det_proc_id, ocr_seq
+    return "", "none", det_proc_id, ocr_seq
 
 
 async def submit_ai_job(
@@ -302,7 +319,9 @@ async def submit_ai_job(
                     "Daily AI processing quota reached for this user account."
                 )
 
-            _, _, source_proc_id = await _resolve_latest_document_text(session, document_id=doc.id)
+            _, _, source_proc_id, _ = await _resolve_latest_document_text(
+                session, document_id=doc.id
+            )
 
             ai_exec = AIExecution(
                 document_id=doc.id,
@@ -477,8 +496,9 @@ class AIOrchestrator:
 
                 src_text = ""
                 src_origin = "none"
+                src_ocr_seq: int | None = None
                 if ai_exec.task_type != AITaskType.OCR.value:
-                    src_text, src_origin, _ = await _resolve_latest_document_text(
+                    src_text, src_origin, _, src_ocr_seq = await _resolve_latest_document_text(
                         session, document_id=doc.id
                     )
 
@@ -494,6 +514,7 @@ class AIOrchestrator:
                     request_params=dict(ai_exec.request_params or {}),
                     source_text=src_text,
                     source_origin=src_origin,
+                    source_ocr_seq=src_ocr_seq,
                     correlation_id=ai_exec.correlation_id,
                 )
                 await session.commit()
@@ -775,6 +796,10 @@ class AIOrchestrator:
                     )
                 ).scalar_one_or_none()
                 doc = _check_document_ai_eligibility(doc, settings=self._settings)
+                if doc.sha256 != ctx.input_sha256:
+                    raise AIValidationError(
+                        "Document content checksum changed during AI execution."
+                    )
 
                 ai_exec = (
                     await session.execute(
@@ -787,6 +812,23 @@ class AIOrchestrator:
                     raise AIValidationError(
                         f"AI execution '{ai_execution_id}' is no longer in 'running' state."
                     )
+
+                if ctx.task_type == AITaskType.EMBED.value:
+                    latest_ocr = (
+                        await session.execute(
+                            select(DocumentOCRResult.execution_seq).where(
+                                DocumentOCRResult.document_id == ctx.document_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if (
+                        latest_ocr is not None
+                        and int(latest_ocr) > ctx.execution_seq
+                        and latest_ocr != ctx.source_ocr_seq
+                    ):
+                        raise AIValidationError(
+                            "Stale embedding execution superseded by newer OCR content."
+                        )
 
                 now = await _db_now(session)
                 ai_exec.status = AILifecycleStatus.SUCCEEDED.value
